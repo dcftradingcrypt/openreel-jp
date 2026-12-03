@@ -1,0 +1,2 @@
+# Keep Windows launchers directly executable after downloading a source archive.
+*.cmd -text whitespace=cr-at-eol

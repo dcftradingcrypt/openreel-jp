@@ -1,0 +1,30 @@
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.egg-info/
+*.pyc
+dist/
+build/
+
+# Output
+openreel_output/
+.openreel/
+openreel_jp_data/
+.pytest_cache/
+.ruff_cache/
+test-results/
+artifacts/
+*.partial.mp4
+
+# Test videos
+*.mp4
+
+# OS
+.DS_Store
+Thumbs.db

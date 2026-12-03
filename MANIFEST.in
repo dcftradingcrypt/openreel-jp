@@ -1,0 +1,3 @@
+include README.upstream.md UPSTREAM.md GETTING_STARTED_JA.md VALIDATION.md
+include setup-windows.cmd start-windows.cmd start-jp.sh
+include tests/ui_smoke.cjs
