@@ -16,6 +16,8 @@
 
 FFmpeg は Windows ZIP に同梱せず、ボタンを押したときに [Gyan の配布サイト](https://www.gyan.dev/ffmpeg/builds/) からダウンロードします。取得量は約 **113 MB** が目安で、展開用に数百 MB 以上の空き容量が必要です。配布元の更新でサイズは変わります。元動画・解析用データ・完成動画の保存には、さらに空き容量を用意してください。
 
+YouTube の取得に必要な Deno と yt-dlp の補助スクリプトは Windows 配布版に含めています。追加の実行環境を自分で入れる必要はありません。
+
 **詳しい最初の1本の手順 → [GETTING_STARTED_JA.md](GETTING_STARTED_JA.md)**
 
 ## 3つの使い方
@@ -144,6 +146,8 @@ ChatGPT の接続情報は、利用できる場合は Windows の資格情報ス
 ## 開発者向け：ソースから起動する
 
 Windows 配布版の利用者は、この節の準備は不要です。ソース版は **Python 3.11 以上、FFmpeg、ffprobe** が必要です。
+
+ソース版で YouTube の URL を使う場合は、[Deno](https://docs.deno.com/runtime/getting_started/installation/) も導入し、`deno --version` が実行できる状態にしてください。yt-dlp の補助スクリプトはアプリの依存関係として導入します。[yt-dlp の公式説明](https://github.com/yt-dlp/yt-dlp/wiki/EJS) も参照できます。手元の動画ファイルだけを使う場合、Deno は不要です。
 
 ### Windows のソース版
 

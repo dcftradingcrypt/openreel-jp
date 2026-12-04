@@ -49,7 +49,7 @@ def main() -> None:
     subprocess.run(command, cwd=ROOT, check=True)
     directory = ROOT / "dist/OpenReelJP"
     deno_directory = directory / "_internal/tools/deno"
-    bundle_deno(deno_directory)
+    deno_manifest = bundle_deno(deno_directory)
     for filename in ("LICENSE", "UPSTREAM.md", "GETTING_STARTED_JA.md"):
         shutil.copy2(ROOT / filename, directory / filename)
     packages = sorted(
@@ -77,7 +77,7 @@ def main() -> None:
     notices.mkdir(exist_ok=True)
     deno_notices = notices / "deno"
     deno_notices.mkdir(exist_ok=True)
-    for filename in ("LICENSE.md", "MANIFEST.json"):
+    for filename in ("LICENSE.md", "MANIFEST.json", *(item["file"] for item in deno_manifest["third_party_licenses"])):
         shutil.copy2(deno_directory / filename, deno_notices / filename)
     for dist in importlib.metadata.distributions():
         name = dist.metadata["Name"]

@@ -12,7 +12,6 @@ import os
 import re
 import shutil
 import stat
-import subprocess
 import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -64,23 +63,16 @@ def extract_tools(archive: Path, destination: Path) -> None:
 
 
 async def verify_tools(directory: Path) -> None:
+    from openreel.studio.media import _run_command
+
     for name in ("ffmpeg.exe", "ffprobe.exe"):
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-        process = await asyncio.create_subprocess_exec(
-            str(directory / "bin" / name), "-version",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            **options,
+        output = await _run_command(
+            [str(directory / "bin" / name), "-version"],
+            timeout=15,
+            label="動画処理ツールの起動確認",
         )
-        try:
-            output, _ = await asyncio.wait_for(process.communicate(), 15)
-            if process.returncode or not output.lower().startswith(name.removesuffix(".exe").encode() + b" version"):
-                raise ValueError("動画処理ツールの起動を確認できませんでした。")
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
+        if not output.lower().startswith(name.removesuffix(".exe").encode() + b" version"):
+            raise ValueError("動画処理ツールの起動を確認できませんでした。")
 
 
 class MediaSetup:

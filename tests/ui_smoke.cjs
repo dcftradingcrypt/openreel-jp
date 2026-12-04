@@ -1,9 +1,9 @@
 /*
- * Japanese UI smoke tests. No real Gemini API key or paid API request is used.
+ * Japanese UI smoke tests. No real AI login or paid API request is used.
  *
- * The first context talks to the real local app, checking input validation and
- * temporary key handling. The second context stubs API responses only inside
- * Playwright, so its deterministic candidates never enter the app's data store.
+ * Real local app checks cover validation, temporary key handling, and a manual
+ * video import/export. Model discovery, OAuth, media setup and AI candidates
+ * are stubbed only inside Playwright; no test credentials reach an AI service.
  *
  * Requirements: Python environment with OpenReel JP, ffmpeg, Playwright, and a
  * compatible Chromium. Run with: node tests/ui_smoke.cjs
@@ -240,7 +240,7 @@ async function onboardingChecks(origin) {
   auth = { configured: false, pending: false, storage: 'memory', accounts, error: 'ログインが拒否されました。もう一度お試しください。' };
   await page.waitForFunction(() => document.getElementById('chatgptStatusText').textContent.includes('拒否'));
   await beginLogin();
-  auth = { configured: false, pending: false, storage: 'memory', accounts, error: 'ログインの期限が切れました。もう一度ログインしてください。' };
+  auth = { configured: false, pending: false, storage: 'memory', accounts, error_code: 'login_expired', message: 'ログインの期限が切れました。もう一度ログインしてください。' };
   await page.waitForFunction(() => document.getElementById('chatgptStatusText').textContent.includes('期限'));
   await page.setViewportSize({ width: 390, height: 844 });
   await assertNoOverflow(page);
@@ -340,6 +340,14 @@ async function manualChecks(origin) {
   assert.equal(job.report.model_calls, 0);
   assert.equal(job.status, 'completed');
   assert.equal(Object.values(job.exports).length, 1);
+  const qc = Object.values(job.exports)[0].qc;
+  assert.equal(qc.ok, true);
+  assert.equal(qc.width, 1080);
+  assert.equal(qc.height, 1920);
+  assert.ok(Math.abs(qc.duration - 8) < 0.1);
+  assert.equal(qc.has_audio, false);
+  assert.equal(await page.locator('.story-grid').count(), 0);
+  assert.match(await page.locator('#summaryContent').innerText(), /AIへの送信なし/);
   await assertNoOverflow(page);
   await page.screenshot({ path: path.join(screenshots, 'manual-export-mobile.png'), fullPage: true });
   assert.deepEqual(errors, []);

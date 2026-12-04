@@ -70,6 +70,7 @@ jobs:
           name: windows-portable-logs
           path: |
             ci-logs/portable/result.json
+            ci-logs/portable/startup-error.log
             ci-logs/portable/**/app.log*
             build/portable/OpenReelJP/warn-OpenReelJP.txt
           retention-days: 14

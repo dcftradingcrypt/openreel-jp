@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from email.header import Header
 
 import httpx
 import pytest
@@ -89,6 +90,22 @@ async def test_manual_upload_edit_export_and_restart_without_credentials(local_e
         assert not restarted.api_key
     finally:
         await restarted.shutdown()
+
+
+async def test_windows_http_clients_can_upload_encoded_japanese_filenames(local_editor, short_video):
+    app, client = local_editor
+    encoded = Header("無音の動き.mp4", "utf-8").encode()
+    response = await client.post("/api/uploads", files={"file": (encoded, short_video.read_bytes())})
+    assert response.status_code == 200, response.text
+    assert response.json()["name"] == "無音の動き.mp4"
+    assert response.json()["media"]["has_audio"] is False
+    unsafe = Header("..\\..\\危険.mp4", "utf-8").encode()
+    response = await client.post("/api/uploads", files={"file": (unsafe, short_video.read_bytes())})
+    assert response.status_code == 200
+    assert response.json()["name"] == "危険.mp4"
+    assert all(path.is_relative_to(app.state.manager.store.uploads_root) for path in (
+        app.state.manager.store.uploads_root.rglob("*.mp4")
+    ))
 
 
 @pytest.mark.parametrize("segments", [None, [], [{"start": 1, "end": 2}, {"start": 0.5, "end": 1.5}]])

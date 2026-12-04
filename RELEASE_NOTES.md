@@ -8,7 +8,7 @@ Windows 10 / 11 の64ビット版では、**`OpenReelJP-0.3.0-Windows-x64.zip`**
 
 初回に **「動画処理の準備」** を押すと、FFmpeg / ffprobe を Gyan の配布元から取得します。FFmpeg 自体は ZIP に同梱しません。取得量は約113 MBが目安で、展開と動画の保存に空き容量が必要です。終了は画面右上の **「アプリを終了」** から行えます。
 
-[最初の1本の手順](GETTING_STARTED_JA.md) / [詳しい説明](README.md)
+[最初の1本の手順](https://github.com/dcftradingcrypt/openreel-jp/blob/v0.3.0/GETTING_STARTED_JA.md) / [詳しい説明](https://github.com/dcftradingcrypt/openreel-jp/blob/v0.3.0/README.md)
 
 ## 使い方を選べるようになりました
 
@@ -38,7 +38,7 @@ Windows 配布版の標準保存先は **`%LOCALAPPDATA%\OpenReelJP`** です。
 
 ## 検証と現在の制約
 
-実 FFmpeg による動画・画像処理、時刻・回転・日本語パス、疑似 HTTP 応答による認証・解析・失敗・再開をテストしています。Windows 配布版のビルドと実行結果は [検証記録](VALIDATION.md) を参照してください。
+実 FFmpeg による動画・画像処理、時刻・回転・日本語パス、疑似 HTTP 応答による認証・解析・失敗・再開をテストしています。Windows 配布版のビルドと実行結果は [検証記録](https://github.com/dcftradingcrypt/openreel-jp/blob/main/VALIDATION.md) を参照してください。
 
 **実アカウントによる ChatGPT ログインと、Gemini / ChatGPT を使った実際の映像内容の判断は未検証です。** 動画の内容理解や、日本語の読み取り、作品としての良さは保証しません。書き出す前と後に、ご自身で再生して確認してください。
 

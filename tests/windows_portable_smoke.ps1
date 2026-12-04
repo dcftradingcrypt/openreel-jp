@@ -8,6 +8,7 @@ $DataRoot = Join-Path $LogRoot '日本語の保存先 (data)'
 $RunRoot = Join-Path $LogRoot '日本語のアプリ (portable)'
 Copy-Item (Join-Path $Repo $Bundle) $RunRoot -Recurse -Force
 $Exe = Join-Path $RunRoot 'OpenReelJP.exe'
+$env:OPENREEL_JP_STARTUP_LOG = Join-Path $LogRoot 'startup-error.log'
 if (!(Test-Path $Exe)) { throw 'Portable executable is missing' }
 $Deno = Join-Path $RunRoot '_internal\tools\deno\deno.exe'
 if (!(Test-Path $Deno)) { throw 'Bundled YouTube JavaScript runtime is missing' }
@@ -15,7 +16,7 @@ $DenoVersion = & $Deno --version
 if ($LASTEXITCODE -ne 0 -or ($DenoVersion -join "`n") -notmatch '^deno 2\.9\.8') {
     throw 'Bundled Deno runtime failed its version check'
 }
-foreach ($notice in @('LICENSE.md', 'MANIFEST.json')) {
+foreach ($notice in @('LICENSE.md', 'V8-LICENSE.txt', 'RUSTY-V8-LICENSE.txt', 'MANIFEST.json')) {
     if (!(Test-Path (Join-Path (Split-Path $Deno) $notice))) { throw "Deno $notice is missing" }
 }
 
@@ -65,9 +66,11 @@ function Wait-Job {
 
 $Process = $null
 try {
-    $runtime = Start-Process -FilePath $Exe -ArgumentList '--runtime-check' -PassThru -Wait
+    $runtime = Start-Process -FilePath $Exe -ArgumentList '--runtime-check' -PassThru
+    if (!$runtime.WaitForExit(60000)) { $runtime.Kill($true); throw 'Frozen runtime check timed out' }
     if ($runtime.ExitCode -ne 0) { throw 'Frozen cryptography or YouTube challenge resources are unavailable' }
-    $worker = Start-Process -FilePath $Exe -ArgumentList '--download-worker','--version' -PassThru -Wait
+    $worker = Start-Process -FilePath $Exe -ArgumentList '--download-worker','--version' -PassThru
+    if (!$worker.WaitForExit(60000)) { $worker.Kill($true); throw 'Frozen yt-dlp worker check timed out' }
     if ($worker.ExitCode -ne 0) { throw 'Frozen yt-dlp worker did not start' }
     $Process = Start-App
     $Url = Wait-App $Process

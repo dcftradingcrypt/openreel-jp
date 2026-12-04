@@ -28,6 +28,24 @@ ARCHIVE_URL = (
 ARCHIVE_SHA256 = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf"
 LICENSE_URL = f"https://raw.githubusercontent.com/denoland/deno/v{DENO_VERSION}/LICENSE.md"
 LICENSE_SHA256 = "f62497fffecc0852960c8d3e6934b9db86d16396e9b604072e923892cae3a588"
+# Deno v2.9.8's Cargo.lock pins v8 150.4.0. Its official Rust wrapper pins
+# this V8 submodule commit; retain both components' redistribution notices.
+THIRD_PARTY_LICENSES = (
+    {
+        "name": "V8",
+        "file": "V8-LICENSE.txt",
+        "source_revision": "ac1e23989121713ca642f6650b34deff7b686896",
+        "url": "https://raw.githubusercontent.com/denoland/v8/ac1e23989121713ca642f6650b34deff7b686896/LICENSE",
+        "sha256": "6ab33af8774a0f396ee3aeeb761e3229057682d6f9fa7f572e390c2cb3a6e509",
+    },
+    {
+        "name": "rusty_v8",
+        "file": "RUSTY-V8-LICENSE.txt",
+        "version": "150.4.0",
+        "url": "https://raw.githubusercontent.com/denoland/rusty_v8/v150.4.0/LICENSE",
+        "sha256": "1c6356fb751d45f0c53093ebf8a7f5e580e802f51999178e19d60f3ec39e147d",
+    },
+)
 MAX_ARCHIVE_SIZE = 128 * 1024**2
 MAX_BINARY_SIZE = 512 * 1024**2
 
@@ -102,6 +120,8 @@ def bundle_deno(destination: Path) -> dict:
         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(60, connect=15)) as client:
             download_verified(client, ARCHIVE_URL, archive, ARCHIVE_SHA256, MAX_ARCHIVE_SIZE)
             download_verified(client, LICENSE_URL, prepared / "LICENSE.md", LICENSE_SHA256, 1024 * 1024)
+            for notice in THIRD_PARTY_LICENSES:
+                download_verified(client, notice["url"], prepared / notice["file"], notice["sha256"], 1024 * 1024)
         executable = prepared / "deno.exe"
         extract_binary(archive, executable)
         version_output = verify_deno(executable)
@@ -117,6 +137,7 @@ def bundle_deno(destination: Path) -> dict:
             "executable_sha256": binary_sha256,
             "license_url": LICENSE_URL,
             "license_sha256": LICENSE_SHA256,
+            "third_party_licenses": list(THIRD_PARTY_LICENSES),
             "version_output": version_output,
         }
         (prepared / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

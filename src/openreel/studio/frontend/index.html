@@ -281,7 +281,7 @@
       $('chatgptAccountLabel').hidden=!auth.configured||!account;
       $('chatgptAccountLabel').textContent=account?`接続中：${typeof account==='string'?account:account.email||account.name||'ChatGPTアカウント'}`:'';
       $('chatgptNewAccount').disabled=state.authBusy||loginPending||state.submitting;
-      $('chatgptStatusText').textContent=loginPending?'開いた公式ページでログインを完了してください。この画面に自動で反映します。':auth.error?String(auth.error):auth.configured?'ログイン済みです。映像から取り出した画像で分析します。会話・音声は分析しません。':state.authOutcome||'OpenAIの公式ページでログインします。OpenReelにパスワードを入力する必要はありません。';
+      $('chatgptStatusText').textContent=loginPending?'開いた公式ページでログインを完了してください。この画面に自動で反映します。':auth.error?String(auth.error):auth.error_code?String(auth.message||state.authOutcome):auth.configured?'ログイン済みです。映像から取り出した画像で分析します。会話・音声は分析しません。':state.authOutcome||'OpenAIの公式ページでログインします。OpenReelにパスワードを入力する必要はありません。';
       $('chatgptStorage').hidden=!auth.configured;
       $('chatgptStorage').textContent=auth.storage==='keyring'?'認証情報はこのPCの資格情報ストアに保存されます。ログアウトでこの接続の認証情報を削除します。':'接続情報は起動中だけ保持します。アプリを終了した後は、もう一度ログインしてください。';
       const models=state.modelLists[provider]||[],selected=state.modelSelected[provider]||'';
@@ -300,7 +300,7 @@
       const wasPending=Boolean(state.auth?.pending),wasConfigured=Boolean(state.auth?.configured);
       state.auth={...status};state.lastAuthAt=Date.now();
       if(status.pending)state.authOutcome='';
-      else if(status.error){state.authOutcome=String(status.error);state.authUrl='';}
+      else if(status.error||status.error_code){state.authOutcome=String(status.error||status.message||'接続を確認して、もう一度ログインしてください。');state.authUrl='';}
       else if(status.configured){state.authOutcome='';state.authUrl='';}
       else if(wasPending||wasConfigured){state.authOutcome=String(status.message||'接続を完了できませんでした。もう一度ログインしてください。');state.authUrl='';}
       if(status.configured&&!status.pending&&!status.error&&state.provider==='chatgpt'&&!state.modelAttempted.has('chatgpt'))loadModels('chatgpt');
@@ -476,6 +476,7 @@
         if(state.system?.media_setup?.status==='installing'||Date.now()-state.lastSystemAt>15000)reads.push(refreshSystem());
         if((state.auth?.pending||state.provider==='chatgpt')&&Date.now()-state.lastAuthAt>(state.auth?.pending?1000:15000)&&!state.authBusy)reads.push(refreshAuth());
         const outcomes=await Promise.allSettled(reads),failures=outcomes.filter(o=>o.status==='rejected');
+        if(state.stopped)return;
         if(failures.length)globalError(errorText(failures[0].reason),async()=>{await refreshSystem();await refreshJobs();if(state.jobId){const job=await api(jobPath(state.jobId));adoptJob(job);}clearGlobalError();});else if(reads.length)clearGlobalError();
       }finally{state.polling=false;}
     }

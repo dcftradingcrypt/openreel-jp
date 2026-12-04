@@ -9,6 +9,7 @@ import shutil
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from email.header import decode_header
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -310,7 +311,18 @@ def create_app(
         if not media_available():
             await file.close()
             raise ValueError("先に「動画処理の準備」を完了してください。")
-        name = Path((file.filename or "source.mp4").replace("\\", "/")).name
+        try:
+            # Browsers send the filename as UTF-8. Some Windows HTTP clients
+            # send an RFC 2047 encoded word instead; decode before validation.
+            parts = decode_header(file.filename or "source.mp4")
+            decoded = "".join(
+                part.decode(encoding or "utf-8", errors="strict") if isinstance(part, bytes) else part
+                for part, encoding in parts
+            )
+            name = Path(decoded.replace("\\", "/")).name
+        except (LookupError, UnicodeError, ValueError):
+            await file.close()
+            raise ValueError("動画のファイル名を読み取れません。名前を変更して選び直してください。") from None
         if not name or "\x00" in name or Path(name).suffix.lower() not in VIDEO_SUFFIXES:
             await file.close()
             raise ValueError("MP4 / MOV / MKV / WEBMなどの動画ファイルを選んでください。")

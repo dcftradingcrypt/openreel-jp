@@ -317,12 +317,19 @@ def deno_distribution(monkeypatch):
         bundle_deno.ARCHIVE_URL: memory.getvalue(),
         bundle_deno.LICENSE_URL: b"MIT test license notice",
     }
+    notices = []
+    for notice in bundle_deno.THIRD_PARTY_LICENSES:
+        content = f"Test notice for {notice['name']}".encode()
+        assets[notice["url"]] = content
+        notices.append({**notice, "sha256": hashlib.sha256(content).hexdigest()})
     monkeypatch.setattr(bundle_deno, "ARCHIVE_SHA256", hashlib.sha256(assets[bundle_deno.ARCHIVE_URL]).hexdigest())
     monkeypatch.setattr(bundle_deno, "LICENSE_SHA256", hashlib.sha256(assets[bundle_deno.LICENSE_URL]).hexdigest())
+    monkeypatch.setattr(bundle_deno, "THIRD_PARTY_LICENSES", tuple(notices))
     original_client = httpx.Client
 
     def handle(request):
-        return httpx.Response(200, content=assets[str(request.url)])
+        content = assets.get(str(request.url))
+        return httpx.Response(200, content=content) if content is not None else httpx.Response(404)
 
     def client_factory(**kwargs):
         return original_client(transport=httpx.MockTransport(handle), **kwargs)
@@ -344,21 +351,42 @@ def test_deno_bundle_promotes_only_after_verification_and_keeps_license(deno_dis
     destination = tmp_path / "_internal/tools/deno"
     manifest = bundle_deno.bundle_deno(destination)
     assert len(verified) == 1
-    assert {path.name for path in destination.iterdir()} == {"deno.exe", "LICENSE.md", "MANIFEST.json"}
+    assert {path.name for path in destination.iterdir()} == {
+        "deno.exe", "LICENSE.md", "MANIFEST.json", "V8-LICENSE.txt", "RUSTY-V8-LICENSE.txt"
+    }
     assert (destination / "LICENSE.md").read_bytes() == assets[bundle_deno.LICENSE_URL]
     assert json.loads((destination / "MANIFEST.json").read_text()) == manifest
+    assert manifest["third_party_licenses"] == list(bundle_deno.THIRD_PARTY_LICENSES)
+    for notice in manifest["third_party_licenses"]:
+        assert (destination / notice["file"]).read_bytes() == assets[notice["url"]]
     assert manifest["executable_sha256"] == hashlib.sha256((destination / "deno.exe").read_bytes()).hexdigest()
     assert manifest["version"] == bundle_deno.DENO_VERSION
     assert not list(destination.parent.glob(".deno-build-*"))
 
 
-@pytest.mark.parametrize("asset", ["archive", "license"])
+@pytest.mark.parametrize("asset", ["archive", "license", "v8_license", "rusty_v8_license"])
 def test_changed_deno_assets_are_never_executed_or_promoted(deno_distribution, tmp_path, asset):
     assets, verified = deno_distribution
-    url = bundle_deno.ARCHIVE_URL if asset == "archive" else bundle_deno.LICENSE_URL
+    url = {
+        "archive": bundle_deno.ARCHIVE_URL,
+        "license": bundle_deno.LICENSE_URL,
+        "v8_license": bundle_deno.THIRD_PARTY_LICENSES[0]["url"],
+        "rusty_v8_license": bundle_deno.THIRD_PARTY_LICENSES[1]["url"],
+    }[asset]
     assets[url] = b"changed upstream content"
     destination = tmp_path / "deno"
     with pytest.raises(ValueError, match="SHA256"):
+        bundle_deno.bundle_deno(destination)
+    assert not verified and not destination.exists()
+    assert not list(tmp_path.glob(".deno-build-*"))
+
+
+@pytest.mark.parametrize("notice_index", [0, 1])
+def test_missing_deno_notice_blocks_release_bundle(deno_distribution, tmp_path, notice_index):
+    assets, verified = deno_distribution
+    del assets[bundle_deno.THIRD_PARTY_LICENSES[notice_index]["url"]]
+    destination = tmp_path / "deno"
+    with pytest.raises(httpx.HTTPStatusError):
         bundle_deno.bundle_deno(destination)
     assert not verified and not destination.exists()
     assert not list(tmp_path.glob(".deno-build-*"))
