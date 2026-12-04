@@ -133,7 +133,7 @@ def main() -> None:
             timer = threading.Timer(1.2, lambda: webbrowser.open(url))
             timer.daemon = True
             timer.start()
-        uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+        uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning", access_log=False)
     else:
         try:
             raise SystemExit(asyncio.run(run_job(args)))

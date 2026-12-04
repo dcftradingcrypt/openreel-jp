@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -29,6 +29,48 @@ _BUDGET_LOCK = threading.Lock()
 
 class StudioAnalysisError(RuntimeError):
     """A safe, user-facing failure; never contains API credentials or raw responses."""
+
+
+class AnalysisBackend(Protocol):
+    cleanup_warnings: list[str]
+
+    async def generate(
+        self,
+        schema: type[ResponseT],
+        prompt: str,
+        video: Path | None,
+        fps: float,
+        reserve: Callable[[], None],
+        cancelled: Cancelled,
+    ) -> ResponseT: ...
+
+    async def close(self) -> None: ...
+
+
+BackendFactory = Callable[[StudioSettings, Path], AnalysisBackend]
+
+
+def _validate_provider(settings: StudioSettings) -> None:
+    if settings.provider == "manual":
+        raise StudioAnalysisError("手動切り出しではAI解析を呼び出せません。動画を再生して範囲を指定してください。")
+    if settings.provider == "chatgpt" and settings.mode != "visual":
+        raise StudioAnalysisError("ChatGPTは音声を受け取りません。映像中心のモードを選んでください。")
+
+
+def _input_version(settings: StudioSettings) -> str:
+    # Included in the outer response cache as well as the inner frame cache.
+    return "chatgpt-timestamped-images-2" if settings.provider == "chatgpt" else "gemini-video-1"
+
+
+def _image_input_note(metadata: dict, configured_fps: float) -> str | None:
+    if metadata.get("input_type") != "timestamped_images":
+        return None
+    return (
+        f"ChatGPT入力: {metadata['duration']:g}秒、設定{configured_fps:g}fps、"
+        f"実際の確認密度{metadata['effective_fps']:g}fps、{metadata['frame_count']}枚、"
+        f"{metadata['width']}×{metadata['height']}px、{metadata['batches']}バッチ。"
+        "音声は送信していません。静止画の間の動きと読めない文字は未確認です。"
+    )
 
 
 class _ProviderModel(BaseModel):
@@ -286,13 +328,21 @@ class _Session:
         api_key: str,
         progress: Progress,
         cancelled: Cancelled,
+        backend_factory: BackendFactory | None = None,
     ):
         self.cache_dir = work_dir / "response-cache" / identity
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.budget = _CallBudget(work_dir, settings.max_model_calls)
-        self.backend = _GeminiBackend(api_key, settings.model)
+        _validate_provider(settings)
+        if backend_factory is not None:
+            self.backend = backend_factory(settings, self.cache_dir)
+        elif settings.provider == "gemini":
+            self.backend = _GeminiBackend(api_key, settings.model)
+        else:
+            raise StudioAnalysisError("ChatGPTへのログインと接続設定が必要です。Geminiへ自動変更はしません。")
         self.progress = progress
         self.cancelled = cancelled
+        self.last_input_metadata: dict = {}
 
     async def request(
         self,
@@ -305,11 +355,14 @@ class _Session:
         fraction: float,
     ) -> tuple[ResponseT, bool]:
         _check_cancelled(self.cancelled)
+        self.last_input_metadata = {}
         cache_path = self.cache_dir / f"{stage}-{_digest(prompt)[:20]}.json"
         if cache_path.exists():
             try:
                 payload = json.loads(cache_path.read_text(encoding="utf-8"))
                 value = schema.model_validate(payload["result"])
+                metadata = payload.get("input_metadata", {})
+                self.last_input_metadata = metadata if isinstance(metadata, dict) else {}
                 await self.progress(f"{message}（保存済みの結果を再利用）", fraction)
                 return value, True
             except (OSError, ValueError, KeyError, TypeError):
@@ -333,7 +386,16 @@ class _Session:
                 if int(time.monotonic()) % 20 < 2:
                     await self.progress(message + "（AIの確認を待っています）", fraction)
             value = await task
-            _atomic_json(cache_path, {"prompt_version": PROMPT_VERSION, "result": value.model_dump()})
+            metadata = getattr(self.backend, "last_input_metadata", {})
+            self.last_input_metadata = metadata if isinstance(metadata, dict) else {}
+            _atomic_json(
+                cache_path,
+                {
+                    "prompt_version": PROMPT_VERSION,
+                    "result": value.model_dump(),
+                    "input_metadata": self.last_input_metadata,
+                },
+            )
             return value, False
         finally:
             if not task.done():
@@ -528,7 +590,12 @@ def rank_candidates(candidates: list[Candidate], maximum: int) -> list[Candidate
 
 def _analysis_settings(settings: StudioSettings) -> dict:
     # Changing only a budget/render option should allow useful cached work to resume.
-    return settings.model_dump(exclude={"max_model_calls", "layout", "aspect_ratio", "review_export"})
+    excluded = {"max_model_calls", "layout", "aspect_ratio", "review_export"}
+    # v0.2.1 was Gemini-only. Its unchanged prompts/results stay reusable after
+    # upgrading, avoiding fresh API calls merely because provider was added.
+    if settings.provider == "gemini":
+        excluded.add("provider")
+    return settings.model_dump(exclude=excluded)
 
 
 async def analyze_video(
@@ -538,9 +605,12 @@ async def analyze_video(
     api_key: str,
     progress: Progress,
     cancelled: Cancelled,
+    *,
+    backend_factory: BackendFactory | None = None,
 ) -> AnalysisReport:
     from .media import make_analysis_clip, probe
 
+    _validate_provider(settings)
     source = Path(source).resolve()
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -548,8 +618,15 @@ async def analyze_video(
     info = await probe(source)
     await progress("元動画を確認しています", 0.01)
     source_hash = await asyncio.to_thread(_file_hash, source, cancelled)
-    identity = _digest({"source": source_hash, "settings": _analysis_settings(settings), "version": PROMPT_VERSION})
-    session = _Session(work_dir, identity, settings, api_key, progress, cancelled)
+    identity = _digest(
+        {
+            "source": source_hash,
+            "settings": _analysis_settings(settings),
+            "version": PROMPT_VERSION,
+            **({"input_version": _input_version(settings)} if settings.provider == "chatgpt" else {}),
+        }
+    )
+    session = _Session(work_dir, identity, settings, api_key, progress, cancelled, backend_factory)
     windows = plan_windows(info.duration, settings.window_seconds, settings.overlap_seconds)
     scans: list[dict] = []
     coverage: list[dict] = []
@@ -574,6 +651,9 @@ async def analyze_video(
             scan, scan_warnings = _convert_scan(response, window, index)
             scans.append(scan)
             warnings.extend(scan_warnings)
+            note = _image_input_note(session.last_input_metadata, settings.scan_fps)
+            if note:
+                warnings.append(f"全編確認 {index + 1}/{len(windows)}: " + note)
             coverage.append(
                 {
                     "start": window.start,
@@ -581,6 +661,8 @@ async def analyze_video(
                     "fps": min(info.fps, settings.scan_fps),
                     "status": "analyzed",
                     "cached": cached,
+                    "provider": settings.provider,
+                    "input": session.last_input_metadata,
                 }
             )
         synthesis, _ = await session.request(
@@ -636,6 +718,9 @@ async def analyze_video(
                 f"準備・動作・結果を詳しく確認しています {index + 1}/{len(proposals)}候補",
                 0.57 + 0.38 * index / max(1, len(proposals)),
             )
+            note = _image_input_note(session.last_input_metadata, settings.detail_fps)
+            if note:
+                warnings.append(f"候補「{proposal.title}」の再確認: " + note)
             candidates.append(gate_candidate(detail, context, info.duration, settings, candidate_id))
         ranked = rank_candidates(candidates, settings.max_clips)
         if not any(candidate.status == "accepted" for candidate in ranked):
@@ -668,6 +753,8 @@ async def review_export(
     work_dir: Path,
     progress: Progress,
     cancelled: Cancelled,
+    *,
+    backend_factory: BackendFactory | None = None,
 ) -> dict:
     """Review the actual rendered result; share the job's cumulative call budget."""
     from .media import probe
@@ -680,6 +767,7 @@ async def review_export(
             "model_calls": 0,
             "total_model_calls": _CallBudget(Path(work_dir), settings.max_model_calls).count,
         }
+    _validate_provider(settings)
     _check_cancelled(cancelled)
     video = Path(video).resolve()
     work_dir = Path(work_dir)
@@ -689,11 +777,14 @@ async def review_export(
         {
             "export": fingerprint,
             "candidate": candidate.model_dump(),
-            "settings": settings.model_dump(exclude={"max_model_calls"}),
+            "settings": settings.model_dump(
+                exclude={"max_model_calls", "provider"} if settings.provider == "gemini" else {"max_model_calls"}
+            ),
             "version": PROMPT_VERSION,
+            **({"input_version": _input_version(settings)} if settings.provider == "chatgpt" else {}),
         }
     )
-    session = _Session(work_dir, identity, settings, api_key, progress, cancelled)
+    session = _Session(work_dir, identity, settings, api_key, progress, cancelled, backend_factory)
     before = session.budget.count
     try:
 
@@ -721,12 +812,16 @@ async def review_export(
         if status == "passed" and (not all(checks) or warnings):
             status = "needs_review"
             warnings.append("完成動画の確認項目に未確認または問題があるため、自動合格にはしませんでした。")
+        note = _image_input_note(session.last_input_metadata, settings.detail_fps)
+        if note:
+            warnings.append(note)
         result = {
             "status": status,
             "reason": response.reason,
             "warnings": list(dict.fromkeys(warnings)),
             "model_calls": session.budget.count - before,
             "total_model_calls": session.budget.count,
+            "input": session.last_input_metadata,
         }
         _atomic_json(session.cache_dir / "review-result.json", result)
         return result

@@ -16,6 +16,7 @@ class StudioModel(BaseModel):
 
 
 class StudioSettings(StudioModel):
+    provider: Literal["gemini", "chatgpt", "manual"] = "gemini"
     mode: Literal["visual", "speech", "mixed"] = "visual"
     instructions: str = Field(default="", max_length=12000)
     model: str = Field(default="gemini-2.5-flash", min_length=1, max_length=200)
@@ -33,6 +34,13 @@ class StudioSettings(StudioModel):
 
     @model_validator(mode="after")
     def check_intervals(self) -> StudioSettings:
+        if self.provider == "chatgpt" and self.mode != "visual":
+            raise ValueError(
+                "ChatGPT接続は時刻付き画像だけを確認し、音声は受け取りません。"
+                "「映像を中心に判断」を選ぶか、音声も扱えるGeminiを選んでください。"
+            )
+        if self.provider == "manual" and self.review_export:
+            raise ValueError("手動で切り出す場合は、完成動画のAI確認をオフにしてください。")
         if self.min_seconds > self.max_seconds:
             raise ValueError("最短の長さは最長の長さ以下にしてください。")
         if self.overlap_seconds >= self.window_seconds:

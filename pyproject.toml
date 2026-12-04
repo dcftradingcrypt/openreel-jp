@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openreel-jp"
-version = "0.2.1"
+version = "0.3.0"
 description = "Japanese content-first OpenReel: coherent visual stories, silent videos and resumable Shorts editing"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -24,6 +24,8 @@ classifiers = [
 dependencies = [
     "google-genai>=3.7,<4",
     "httpx[socks]>=0.28,<1",
+    "PyJWT[crypto]>=2.10,<3",
+    "keyring>=25,<26",
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
     "fastapi>=0.110",
@@ -35,10 +37,13 @@ dependencies = [
     "tenacity>=8.0",
     "python-dotenv>=1.0",
     "python-multipart>=0.0.20",
-    "yt-dlp>=2025.1",
+    "yt-dlp[default]>=2025.1",
 ]
 
 [project.optional-dependencies]
+portable = [
+    "pyinstaller>=6.22,<7",
+]
 cloud-worker = [
     "google-cloud-storage>=2.14",
     "supabase>=2.0",

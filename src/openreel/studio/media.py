@@ -68,7 +68,7 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
 async def _run_command(args: Sequence[str], *, timeout: float, label: str) -> bytes:
     """Use argument arrays, bounded time, and cancellation that stops FFmpeg."""
     options: dict = {"start_new_session": True} if os.name == "posix" else {
-        "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP,
+        "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
     }
     spawning = asyncio.create_task(asyncio.create_subprocess_exec(
         *args,

@@ -87,19 +87,36 @@ async function assertNoOverflow(page) {
   assert.ok(size.body <= size.width && size.page <= size.width, JSON.stringify(size));
 }
 
+async function chooseProvider(page, provider) {
+  const input = page.locator(`input[name=provider][value=${provider}]`);
+  if (!(await input.isVisible())) await page.locator('#providerChoice > summary').click();
+  await input.check();
+}
+
 async function inputChecks(origin) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1080 } });
+  // Only discovery is stubbed: submitting the placeholder key keeps it in the
+  // real app's memory, and never sends that placeholder to Google's API.
+  await context.route('**/api/models*', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ models: [{ id: 'gemini-ui-test', name: 'UIテスト専用モデル' }], recommended_model: 'gemini-ui-test' }) }));
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(origin, { waitUntil: 'networkidle' });
   await page.locator('#analyzeButton:not([disabled])').waitFor();
+  assert.equal(await page.locator('input[name=provider]:checked').count(), 0);
   assert.equal(await page.locator('input[name=mode]:checked').inputValue(), 'visual');
   assert.equal(await page.locator('#layout').inputValue(), 'fit');
   assert.equal(await page.locator('#jobList').innerText(), '作業を始めると、ここに残ります。');
   await assertNoOverflow(page);
   await page.screenshot({ path: path.join(screenshots, 'input-desktop.png'), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertNoOverflow(page);
+  await page.screenshot({ path: path.join(screenshots, 'input-mobile.png'), fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1080 });
 
+  await page.locator('#analyzeButton').click();
+  assert.match(await page.locator('#newError').innerText(), /使い方を選んで/);
+  await chooseProvider(page, 'gemini');
   await page.getByRole('tab', { name: '保存場所を指定' }).click();
   await page.locator('#inputPath').fill(path.join(temporary, 'does-not-exist.mp4'));
   await page.locator('#minSeconds').fill('61');
@@ -107,16 +124,15 @@ async function inputChecks(origin) {
   assert.match(await page.locator('#newError').innerText(), /最短の長さ/);
   await page.locator('#minSeconds').fill('8');
   await page.locator('#analyzeButton').click();
-  assert.match(await page.locator('#newError').innerText(), /先にGemini/);
-
-  // Connection POST only keeps this placeholder in app memory; it does not
-  // verify the key, request a model list, or perform an analysis.
+  assert.match(await page.locator('#newError').innerText(), /Geminiのキー/);
   await page.locator('#apiKey').fill('ui-test-placeholder-not-a-real-key');
   await page.locator('#connectButton').click();
   await page.locator('#connectionMessage.success').waitFor();
   assert.equal(await page.locator('#apiKey').inputValue(), '');
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
-  assert.equal(await page.locator('#connectionPillText').innerText(), '接続設定済み');
+  assert.equal(await page.locator('#connectionPillText').innerText(), 'Gemini キー設定済み');
+  assert.equal(await page.locator('#model').inputValue(), 'gemini-ui-test');
+  assert.equal(await page.locator('#modelDetails').getAttribute('open'), null);
   await page.locator('#analyzeButton').click();
   await page.locator('#analyzeButton:not([disabled])').waitFor();
   assert.match(await page.locator('#newError').innerText(), /存在|見つか|動画|ファイル/);
@@ -125,24 +141,207 @@ async function inputChecks(origin) {
   await page.getByRole('tab', { name: 'ファイルを選ぶ' }).click();
   await page.locator('#analyzeButton').click();
   assert.match(await page.locator('#newError').innerText(), /元の動画ファイルを選んで/);
-  await page.locator('input[name=mode][value=speech]').check();
+  await page.locator('.mode-option').filter({ hasText: '話を重視' }).click();
   assert.match(await page.locator('#modeHint').innerText(), /話している内容/);
+  await chooseProvider(page, 'chatgpt');
+  assert.equal(await page.locator('input[name=mode]:checked').inputValue(), 'speech');
+  assert.equal(await page.locator('#modeIncompatible').isVisible(), true);
+  await page.locator('#analyzeButton').click();
+  assert.match(await page.locator('#newError').innerText(), /会話・音を分析できません/);
+  await page.locator('#useVisualMode').click();
+  assert.equal(await page.locator('input[name=mode]:checked').inputValue(), 'visual');
+  await chooseProvider(page, 'manual');
+  assert.equal(await page.locator('#manualRange').isVisible(), true);
+  assert.equal(await page.locator('#modelSettings').isVisible(), false);
+  await page.locator('#manualEnd').fill('0:00');
+  await page.locator('#analyzeButton').click();
+  assert.match(await page.locator('#newError').innerText(), /終了は開始より後/);
+  await page.locator('#manualEnd').fill('0:10');
   await page.locator('#layout').selectOption('center');
   assert.match(await page.locator('#layoutHint').innerText(), /端にある/);
   await page.getByRole('tab', { name: 'YouTubeのURL' }).click();
   await page.getByRole('tab', { name: 'YouTubeのURL' }).press('ArrowLeft');
   assert.equal(await page.getByRole('tab', { name: '保存場所を指定' }).getAttribute('aria-selected'), 'true');
-
-  await page.request.delete(`${origin}/api/connection`);
-  await page.reload({ waitUntil: 'networkidle' });
   await page.setViewportSize({ width: 390, height: 844 });
   await assertNoOverflow(page);
-  await page.screenshot({ path: path.join(screenshots, 'input-mobile.png'), fullPage: true });
+  await page.screenshot({ path: path.join(screenshots, 'manual-mobile.png'), fullPage: true });
+  await page.request.delete(`${origin}/api/connection`);
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
+async function onboardingChecks(origin) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1080 } });
+  const accounts = [{ id: 'account-a', name: 'テスト用アカウントA', email: 'a@example.test' }, { id: 'account-b', name: 'テスト用アカウントB', email: 'b@example.test' }];
+  let auth = { configured: false, pending: false, storage: 'memory', accounts };
+  let previousConfigured = false;
+  const loginBodies = [];
+  let configured = false, modelFailure = true, createCount = 0;
+  let createdPayload;
+  const actions = [];
+  const job = fixtureJob();
+  await context.route('https://auth.openai.com/**', route => route.fulfill({ status: 200, contentType: 'text/html', body: '<p>UIテスト用のログイン画面です。実際のログインは行いません。</p>' }));
+  await context.route('**/api/**', async route => {
+    const request = route.request(), url = new URL(request.url()), pathname = url.pathname;
+    const json = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+    if (pathname === '/api/system') return json({ ffmpeg: true, ffprobe: true, providers: { gemini: { configured }, chatgpt: auth, manual: { available: true } }, can_shutdown: false });
+    if (pathname === '/api/jobs' && request.method() === 'GET') return json({ jobs: createCount ? [job] : [] });
+    if (pathname === '/api/connection') { configured = request.method() !== 'DELETE'; return json({ configured }); }
+    if (pathname === '/api/models') {
+      if (url.searchParams.get('provider') === 'gemini' && modelFailure) return json({ detail: 'テスト：モデルを取得できませんでした。キーと接続を確認してください。' }, 502);
+      return json({ models: [{ id: 'test-other', name: '比較用モデル' }, { id: 'test-recommended', name: 'おすすめモデル' }], recommended_model: 'test-recommended' });
+    }
+    if (pathname === '/api/chatgpt/status') return json(auth);
+    if (pathname === '/api/chatgpt/login') {
+      actions.push(request.method() === 'POST' ? 'login' : 'cancel');
+      if (request.method() === 'DELETE') { auth = { configured: previousConfigured, pending: false, storage: 'memory', accounts }; return json(auth); }
+      loginBodies.push(request.postDataJSON()); previousConfigured = auth.configured;
+      auth = { configured: previousConfigured, pending: true, storage: 'memory', accounts, expires_at: new Date(Date.now() + 600000).toISOString() };
+      return json({ authorization_url: 'https://auth.openai.com/oauth/authorize?ui_test=true', status: 'pending' });
+    }
+    if (pathname === '/api/chatgpt/connection' && request.method() === 'DELETE') { actions.push('logout'); auth = { configured: false, pending: false, storage: 'memory', accounts }; return json(auth); }
+    if (pathname === '/api/jobs' && request.method() === 'POST') { createCount++; createdPayload = request.postDataJSON(); await wait(300); return json(job); }
+    if (pathname === '/api/jobs/ui-fixture') return json(job);
+    if (pathname.endsWith('/source')) return route.fulfill({ status: 404 });
+    return json({ detail: `Unexpected UI test request: ${pathname}` }, 400);
+  });
+  const page = await context.newPage(), errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(origin, { waitUntil: 'networkidle' });
+  await chooseProvider(page, 'gemini');
+  await page.locator('#apiKey').fill('ui-test-placeholder-not-a-real-key');
+  await page.locator('#connectButton').click();
+  await page.locator('#connectionMessage.error').waitFor();
+  assert.match(await page.locator('#connectionMessage').innerText(), /モデルを取得できません/);
+  assert.equal(await page.locator('#model').inputValue(), '');
+  await page.locator('#modelDetails > summary').click();
+  modelFailure = false;
+  await page.locator('#loadModels').click();
+  await page.locator('#connectionMessage.success').waitFor();
+  assert.equal(await page.locator('#model').inputValue(), 'test-recommended');
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
+
+  await chooseProvider(page, 'chatgpt');
+  await page.locator('#chatgptAccount').selectOption('account-b');
+  async function beginLogin(button = '#chatgptLogin') {
+    const popup = page.waitForEvent('popup');
+    await page.locator(button).click();
+    const loginPage = await popup;
+    await page.locator('#chatgptCancel').waitFor();
+    await loginPage.close();
+  }
+  await beginLogin();
+  assert.equal(await page.locator('#chatgptLogin').isDisabled(), true);
+  assert.equal(loginBodies[0].account_id, 'account-b');
+  await page.screenshot({ path: path.join(screenshots, 'login-waiting-desktop-TEST.png'), fullPage: true });
+  await page.locator('#chatgptCancel').click();
+  await page.waitForFunction(() => document.getElementById('chatgptStatusText').textContent.includes('キャンセル'));
+  await beginLogin();
+  auth = { configured: false, pending: false, storage: 'memory', accounts, error: 'ログインが拒否されました。もう一度お試しください。' };
+  await page.waitForFunction(() => document.getElementById('chatgptStatusText').textContent.includes('拒否'));
+  await beginLogin();
+  auth = { configured: false, pending: false, storage: 'memory', accounts, error: 'ログインの期限が切れました。もう一度ログインしてください。' };
+  await page.waitForFunction(() => document.getElementById('chatgptStatusText').textContent.includes('期限'));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertNoOverflow(page);
+  await page.screenshot({ path: path.join(screenshots, 'login-expired-mobile-TEST.png'), fullPage: true });
+  await beginLogin();
+  auth = { configured: true, pending: false, storage: 'memory', accounts, account: accounts[1] };
+  await page.waitForFunction(() => document.getElementById('connectionPillText').textContent === 'ChatGPT 接続済み');
+  await page.locator('#connectionMessage.success').waitFor();
+  assert.equal(await page.locator('#model').inputValue(), 'test-recommended');
+  assert.match(await page.locator('#chatgptStorage').innerText(), /起動中だけ/);
+  await beginLogin('#chatgptNewAccount');
+  assert.equal(loginBodies.at(-1).new_account, true);
+  assert.equal(await page.locator('#connectionPillText').innerText(), 'ログイン待ち');
+  await page.locator('#chatgptCancel').click();
+  await page.waitForFunction(() => document.getElementById('connectionPillText').textContent === 'ChatGPT 接続済み');
+  await page.locator('#connectionMessage.success').waitFor();
   await page.getByRole('tab', { name: '保存場所を指定' }).click();
-  await page.locator('#inputPath').fill(path.join(temporary, 'does-not-exist.mp4'));
+  await page.locator('#inputPath').fill('/ui-test/silent.mp4');
+  await page.locator('#newForm').evaluate(form => { form.requestSubmit(); form.requestSubmit(); });
+  await page.locator('[data-candidate-id=first]').waitFor();
+  assert.equal(createCount, 1);
+  assert.equal(createdPayload.settings.provider, 'chatgpt');
+  assert.equal(createdPayload.settings.mode, 'visual');
+  assert.equal(createdPayload.settings.model, 'test-recommended');
+  await page.locator('#newJobButton').click();
+  await page.locator('#chatgptLogout').click();
+  await page.waitForFunction(() => document.getElementById('chatgptStatusText').textContent.includes('ログアウトしました'));
+  assert.ok(actions.includes('cancel') && actions.includes('logout'));
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
+async function mediaSetupChecks(origin) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  let mediaSetup = { status: 'missing', progress: 0, message: 'テスト：動画処理の準備が必要です。' };
+  let setupRequests = 0, shutdownRequests = 0;
+  await context.route('**/api/**', route => {
+    const pathname = new URL(route.request().url()).pathname;
+    const json = body => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+    if (pathname === '/api/system') return json({ ffmpeg: mediaSetup.status === 'ready', ffprobe: mediaSetup.status === 'ready', media_setup: mediaSetup, can_shutdown: true, providers: { gemini: { configured: false }, chatgpt: { configured: false, pending: false }, manual: { available: true } } });
+    if (pathname === '/api/jobs') return json({ jobs: [{ id: 'active-ui-test', name: 'UI検証中の作業', status: 'analyzing' }] });
+    if (pathname === '/api/setup/media') { setupRequests++; mediaSetup = { status: 'installing', progress: 0.2, message: 'テスト：ダウンロードしています。' }; return json(mediaSetup); }
+    if (pathname === '/api/shutdown') { shutdownRequests++; return json({ status: 'shutting_down' }); }
+    return json({});
+  });
+  const page = await context.newPage(), errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(origin, { waitUntil: 'networkidle' });
+  await page.locator('#setupNotice').waitFor();
+  await chooseProvider(page, 'manual');
+  assert.equal(await page.locator('#chooseFile').isDisabled(), true);
+  assert.equal(await page.locator('#analyzeButton').isDisabled(), true);
+  await page.locator('#prepareMedia').evaluate(button => { button.click(); button.click(); });
+  await page.locator('#mediaProgress').waitFor();
+  assert.equal(setupRequests, 1);
+  mediaSetup = { status: 'failed', progress: 0, error: 'テスト：通信に失敗しました。接続を確認してやり直してください。' };
+  await page.waitForFunction(() => document.getElementById('prepareMedia').textContent === '準備をやり直す');
+  assert.equal(await page.locator('#chooseFile').isDisabled(), true);
+  await assertNoOverflow(page);
+  await page.screenshot({ path: path.join(screenshots, 'media-setup-error-mobile-TEST.png'), fullPage: true });
+  await page.locator('#prepareMedia').click();
+  mediaSetup = { status: 'ready', progress: 1, message: '準備ができました。' };
+  await page.locator('#chooseFile:not([disabled])').waitFor();
+  assert.equal(await page.locator('#setupNotice').isVisible(), false);
+  page.once('dialog', dialog => dialog.dismiss());
+  await page.locator('#shutdownButton').click();
+  assert.equal(shutdownRequests, 0);
+  page.once('dialog', dialog => dialog.accept());
+  await page.locator('#shutdownButton').click();
+  await page.waitForFunction(() => document.getElementById('globalNoticeText').textContent.includes('アプリを終了しました'));
+  assert.equal(shutdownRequests, 1);
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
+async function manualChecks(origin) {
+  const filename = path.join(temporary, '手動で試す動画.mp4');
+  execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=duration=12:size=320x180:rate=24', '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '2', '-pix_fmt', 'yuv420p', filename]);
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage(), errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(origin, { waitUntil: 'networkidle' });
+  await chooseProvider(page, 'manual');
+  await page.locator('#fileInput').setInputFiles(filename);
+  await page.locator('#manualEnd').fill('0:08');
   await page.locator('#analyzeButton').click();
-  assert.match(await page.locator('#newError').innerText(), /先にGemini/);
-  await page.screenshot({ path: path.join(screenshots, 'input-mobile-error.png'), fullPage: true });
+  const candidate = page.locator('[data-candidate-id]').first();
+  await candidate.waitFor({ timeout: 30000 });
+  await candidate.locator('[data-action=select]').check();
+  await page.locator('#renderButton:not([disabled])').waitFor();
+  await page.locator('#renderButton').click();
+  await page.locator('.export-result').waitFor({ timeout: 60000 });
+  const jobId = decodeURIComponent(new URL(page.url()).hash.replace('#job/', ''));
+  const job = await (await page.request.get(`${origin}/api/jobs/${encodeURIComponent(jobId)}`)).json();
+  assert.equal(job.settings.provider, 'manual');
+  assert.equal(job.settings.review_export, false);
+  assert.equal(job.report.model_calls, 0);
+  assert.equal(job.status, 'completed');
+  assert.equal(Object.values(job.exports).length, 1);
+  await assertNoOverflow(page);
+  await page.screenshot({ path: path.join(screenshots, 'manual-export-mobile.png'), fullPage: true });
   assert.deepEqual(errors, []);
   await context.close();
 }
@@ -290,8 +489,11 @@ async function cleanup() {
   const origin = await startServer();
   browser = await launchBrowser();
   await inputChecks(origin);
+  await onboardingChecks(origin);
+  await mediaSetupChecks(origin);
+  await manualChecks(origin);
   await candidateChecks(origin);
-  console.log(JSON.stringify({ ok: true, real_api_key_used: false, actual_input_ui: 'passed', isolated_stub_candidate_ui: 'passed', desktop_width: 1440, mobile_width: 390, screenshots }));
+  console.log(JSON.stringify({ ok: true, real_api_key_used: false, actual_input_ui: 'passed', official_login_states_stub: 'passed', media_setup_states_stub: 'passed', real_manual_export: 'passed', isolated_stub_candidate_ui: 'passed', desktop_width: 1440, mobile_width: 390, screenshots }));
   await cleanup();
 })().catch(async error => {
   console.error(error);

@@ -8,12 +8,13 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from openreel.studio.models import Candidate, Span, StudioSettings
+from openreel.studio.chatgpt_auth import ChatGPTAuth
+from openreel.studio.models import AnalysisReport, Candidate, Span, StudioSettings
+from openreel.studio.runtime import configure_media_path, download_command
 from openreel.studio.store import ACTIVE_STATUSES, JobStore, now
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}
@@ -67,6 +68,7 @@ async def stop_download(process: asyncio.subprocess.Process) -> None:
             "/F",
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
         await killer.wait()
         if process.returncode is None:
@@ -92,6 +94,8 @@ async def stop_download(process: asyncio.subprocess.Process) -> None:
 class JobManager:
     def __init__(self, root: Path):
         self.store = JobStore(root)
+        configure_media_path(self.store.root)
+        self.chatgpt_auth = ChatGPTAuth(self.store.root)
         self.api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
         self.default_model = os.environ.get("OPENREEL_JP_MODEL", "gemini-2.5-flash")
         self.tasks: dict[str, asyncio.Task] = {}
@@ -103,6 +107,8 @@ class JobManager:
             message = message.replace(self.api_key, "[非表示]")
         message = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[非表示]", message)
         message = re.sub(r"(?i)(api[_-]?key|key)=([^\s&]+)", r"\1=[非表示]", message)
+        message = re.sub(r"(?i)(Bearer\s+)\S+", r"\1[非表示]", message)
+        message = re.sub(r"(?i)(access_token|refresh_token|id_token|code|state)=([^\s&]+)", r"\1=[非表示]", message)
         return message[-1600:]
 
     def require_key(self) -> None:
@@ -113,8 +119,54 @@ class JobManager:
         task = self.tasks.get(job_id)
         return bool(task and not task.done())
 
-    def create(self, settings: StudioSettings, source: str | None = None, url: str | None = None) -> dict:
-        self.require_key()
+    def provider_busy(self, provider: str) -> bool:
+        return any(
+            self.active(job["id"]) and job["settings"].get("provider", "gemini") == provider
+            for job in self.store.all()
+        )
+
+    async def check_connection(self, settings: StudioSettings) -> None:
+        if settings.provider == "gemini":
+            self.require_key()
+        elif settings.provider == "chatgpt":
+            await self.chatgpt_auth.get_access_token()
+
+    def backend_factory(self, settings: StudioSettings):
+        if settings.provider != "chatgpt":
+            return None
+        from openreel.studio.chatgpt_backend import ChatGPTBackend
+
+        return lambda config, cache_dir: ChatGPTBackend(
+            model=config.model,
+            get_access_token=self.chatgpt_auth.get_access_token,
+            work_dir=cache_dir,
+        )
+
+    @staticmethod
+    def validate_spans(spans: list[Span], settings: StudioSettings, duration: float | None = None) -> None:
+        if not 1 <= len(spans) <= 3:
+            raise ValueError("切り抜く区間は1〜3か所にしてください。")
+        if any(a.end > b.start for a, b in zip(spans, spans[1:])):
+            raise ValueError("区間は元動画の順序で、重ならないよう指定してください。")
+        if duration is not None and any(span.end > duration + 0.02 for span in spans):
+            raise ValueError("元動画の長さを超える区間は指定できません。")
+        length = sum(span.end - span.start for span in spans)
+        if not settings.min_seconds <= length <= settings.max_seconds:
+            raise ValueError(f"合計の長さを{settings.min_seconds:g}〜{settings.max_seconds:g}秒にしてください。")
+
+    def create(
+        self,
+        settings: StudioSettings,
+        source: str | None = None,
+        url: str | None = None,
+        manual_segments: list[Span] | None = None,
+    ) -> dict:
+        if settings.provider == "gemini":
+            self.require_key()
+        if settings.provider == "manual":
+            self.validate_spans(manual_segments or [], settings)
+        elif manual_segments is not None:
+            raise ValueError("区間の指定は「AIなしで区間を指定」で利用できます。")
         if bool(source) == bool(url):
             raise ValueError("動画ファイルまたはYouTube URLを1つ指定してください。")
         path = source_path(source) if source else None
@@ -135,11 +187,12 @@ class JobManager:
             "error": None,
             "created_at": now(),
             "updated_at": now(),
-            "resume_action": "analyze",
+            "resume_action": "manual" if settings.provider == "manual" else "analyze",
+            "manual_segments": [span.model_dump() for span in manual_segments] if manual_segments else None,
             "source_fingerprint": None,
         }
         self.store.save(job)
-        self.tasks[job["id"]] = asyncio.create_task(self._run(job["id"], "analyze"))
+        self.tasks[job["id"]] = asyncio.create_task(self._run(job["id"], job["resume_action"]))
         return job
 
     async def update_progress(self, job: dict, text: str, ratio: float) -> None:
@@ -153,9 +206,7 @@ class JobManager:
         job["status"] = "downloading"
         await self.update_progress(job, "YouTubeから元動画を取得しています", 0.01)
         command = [
-            sys.executable,
-            "-m",
-            "yt_dlp",
+            *download_command(),
             "--ignore-config",
             "--no-playlist",
             "--no-progress",
@@ -179,7 +230,7 @@ class JobManager:
             {"start_new_session": True}
             if os.name == "posix"
             else {
-                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP,
+                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
             }
         )
         spawning = asyncio.create_task(
@@ -218,10 +269,11 @@ class JobManager:
         job = self.store.get(job_id)
         try:
             async with self.gate:
-                self.require_key() if action == "analyze" or job["settings"].get("review_export") else None
+                settings = StudioSettings.model_validate(job["settings"])
+                if action == "analyze" or settings.review_export:
+                    await self.check_connection(settings)
                 job["error"] = None
                 source = source_path(job["source"]) if job.get("source") else await self._download(job)
-                settings = StudioSettings.model_validate(job["settings"])
                 work = self.store.job_dir(job_id) / "analysis"
                 work.mkdir(parents=True, exist_ok=True)
                 from openreel.studio.media import probe
@@ -244,6 +296,7 @@ class JobManager:
                         api_key=self.api_key,
                         progress=lambda text, ratio: self.update_progress(job, text, ratio),
                         cancelled=lambda: job["status"] == "cancelled",
+                        backend_factory=self.backend_factory(settings),
                     )
                     if await asyncio.to_thread(fingerprint, source) != current_hash:
                         raise RuntimeError("分析中に元動画が変更されました。元動画を閉じて再開してください。")
@@ -252,6 +305,31 @@ class JobManager:
                     job["stage"] = (
                         "候補を確認して書き出してください" if report.candidates else "条件に合う候補がありませんでした"
                     )
+                    job["progress"] = 1.0
+                elif action == "manual":
+                    spans = [Span.model_validate(item) for item in job.get("manual_segments") or []]
+                    self.validate_spans(spans, settings, media.duration)
+                    candidate = Candidate(
+                        id="manual-1",
+                        title="指定した区間",
+                        reason="利用者が指定した区間です。映像AIによる内容判定はしていません。",
+                        segments=spans,
+                        main_relevance=0,
+                        confidence=0,
+                        complete=False,
+                        status="needs_review",
+                        selected=True,
+                        warnings=["つながりと見切れを再生して確認してください。"],
+                    )
+                    report = AnalysisReport(
+                        theme="手動で区間を指定",
+                        summary="AIを使わず、指定した区間を元の順番でつなぎます。",
+                        candidates=[candidate],
+                    )
+                    job["report"] = report.model_dump(mode="json")
+                    job["source_fingerprint"] = current_hash
+                    job["status"] = "ready"
+                    job["stage"] = "指定した区間を確認して書き出してください"
                     job["progress"] = 1.0
                 else:
                     await self._render(job, source, settings, work)
@@ -305,6 +383,7 @@ class JobManager:
                     work_dir=work,
                     progress=lambda text, ratio: self.update_progress(job, text, (index + 0.8) / len(pending)),
                     cancelled=lambda: job["status"] == "cancelled",
+                    backend_factory=self.backend_factory(settings),
                 )
                 result["review"] = review
                 job["report"]["model_calls"] = review.get("total_model_calls", job["report"].get("model_calls", 0))
@@ -319,6 +398,8 @@ class JobManager:
             if unverified
             else "書き出しとAIによる内容確認が完了しました。完成動画を再生して確認してください。"
         )
+        if settings.provider == "manual":
+            job["stage"] = "書き出しが完了しました。再生して仕上がりを確認してください。"
         job["progress"] = 1.0
 
     def resume(self, job_id: str, max_model_calls: int | None = None) -> dict:
@@ -329,7 +410,8 @@ class JobManager:
             raise ValueError("再開できる中断中の作業ではありません。")
         action = job.get("resume_action", "analyze")
         if action == "analyze" or job["settings"].get("review_export"):
-            self.require_key()
+            if job["settings"].get("provider", "gemini") == "gemini":
+                self.require_key()
         if max_model_calls is not None:
             settings = StudioSettings.model_validate({**job["settings"], "max_model_calls": max_model_calls})
             job["settings"] = settings.model_dump(mode="json")
@@ -365,7 +447,8 @@ class JobManager:
         if not job.get("report"):
             raise ValueError("先に動画を分析してください。")
         if job["settings"].get("review_export"):
-            self.require_key()
+            if job["settings"].get("provider", "gemini") == "gemini":
+                self.require_key()
         ids = list(dict.fromkeys(candidate_ids))
         candidates = {c["id"]: c for c in job["report"]["candidates"]}
         if not ids or len(ids) > 8 or any(i not in candidates for i in ids):
@@ -374,7 +457,7 @@ class JobManager:
             candidate = candidates[candidate_id]
             if candidate["status"] == "rejected":
                 raise ValueError("見送りの候補は書き出せません。範囲を編集して内容を確認してください。")
-            if candidate["status"] == "needs_review":
+            if candidate["status"] == "needs_review" and job["settings"].get("provider") != "manual":
                 candidate["warnings"] = list(
                     dict.fromkeys(
                         candidate.get("warnings", [])
@@ -422,12 +505,12 @@ class JobManager:
                 modified["status"] = "needs_review"
                 modified["complete"] = False
                 modified["selected"] = False
-                modified["warnings"] = list(
-                    dict.fromkeys(
-                        candidate.get("warnings", [])
-                        + ["切り抜く範囲を変更しました。元の分析評価はこの範囲の品質を保証しません。 "]
-                    )
+                range_warning = (
+                    "切り抜く範囲を変更しました。再生してつながりを確認してください。"
+                    if job["settings"].get("provider") == "manual"
+                    else "切り抜く範囲を変更しました。元の分析評価はこの範囲の品質を保証しません。"
                 )
+                modified["warnings"] = list(dict.fromkeys(candidate.get("warnings", []) + [range_warning]))
                 old = job["exports"].pop(candidate_id, None)
                 if old:
                     modified["warnings"].append("前回の書き出しは変更前のため、書き出し直してください。")
@@ -449,3 +532,4 @@ class JobManager:
                 pending.append(task)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        await self.chatgpt_auth.close()
