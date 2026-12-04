@@ -1,4 +1,20 @@
-# OpenReel JP 0.2.0 — 検証記録
+# OpenReel JP — 検証記録
+
+## 0.2.1: Windowsセットアップ修正
+
+確認日: 2026-12-05
+
+- 初回セットアップのPython選択、壊れた仮想環境の退避、再実行、失敗時の終了コードとログを見直しました。
+- FFmpegとffprobeの両方が実際に起動できることを必須としました。
+- インストールとimportだけで完了せず、一時データで実アプリを動かし、画面とシステムAPIのHTTP 200を確認します。利用者の作業データやAPIキーを使いません。
+- FastAPI 0.165.1 と OpenTelemetry API 1.46.0 の組み合わせでHTTP 500を再現しました。`get_logger()` の呼び出し仕様の不一致です。`opentelemetry-api>=1.44,<1.46` に制限し、1.45.3で実アプリが200を返すことを確認しました。上流の変更は [OpenTelemetry公式変更履歴](https://github.com/open-telemetry/opentelemetry-python/blob/main/CHANGELOG.md) の1.46.0に記載されています。
+- SPDXライセンス表記に対応するよう、ビルド時のsetuptools最低版を77.0.3に修正しました。
+
+Linux / Python 3.12.16で、実セットアップhelperの再実行、依存修復、`pip check`、アプリの応答、FFmpeg双方の起動まで完了しました。**`python -m pytest -q` は79件通過**（既存54件＋セットアップ25件）。変更コードのRuff、wheelとソース配布のビルドも通過しています。
+
+Windows用の [自動検証](.github/workflows/windows-setup.yml) は、日本語・空白・括弧を含むフォルダで実際の `setup-windows.cmd` を実行します。初回、再実行、保存データと設定の保持、ローカルHTTP起動を対象とし、結果は [GitHub Actions](https://github.com/dcftradingcrypt/openreel-jp/actions/workflows/windows-setup.yml) に残します。
+
+## 0.2.0の検証記録
 
 確認日: 2026-12-03
 

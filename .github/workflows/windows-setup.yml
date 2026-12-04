@@ -1,0 +1,73 @@
+name: Windows setup
+
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-setup.yml'
+      - 'tests/windows_setup_smoke.ps1'
+      - '*-windows.cmd'
+      - 'tools/**'
+      - 'pyproject.toml'
+      - 'src/**'
+  pull_request:
+    paths:
+      - '.github/workflows/windows-setup.yml'
+      - 'tests/windows_setup_smoke.ps1'
+      - '*-windows.cmd'
+      - 'tools/**'
+      - 'pyproject.toml'
+      - 'src/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-setup-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  setup-python312:
+    name: Windows / Python 3.12 / first setup and rerun
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: 'OpenReel JP 日本語 (setup)'
+    env:
+      PYTHONUTF8: '1'
+      PYTHONUNBUFFERED: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PIP_NO_INPUT: '1'
+      GEMINI_API_KEY: ''
+      GOOGLE_API_KEY: ''
+
+    steps:
+      - name: Check out into a path with Japanese, spaces and parentheses
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: 'OpenReel JP 日本語 (setup)'
+          persist-credentials: false
+
+      - name: Set up Python 3.12 x64
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+          # Intentionally do not restore a venv: this checks a first install.
+
+      - name: Run the real Windows setup and local startup checks
+        timeout-minutes: 22
+        run: .\tests\windows_setup_smoke.ps1 -PrepareFFmpeg
+
+      - name: Preserve setup and startup logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-setup-python312-logs
+          path: |
+            OpenReel JP 日本語 (setup)/setup.log
+            OpenReel JP 日本語 (setup)/ci-logs/*.log
+          if-no-files-found: warn
+          retention-days: 7

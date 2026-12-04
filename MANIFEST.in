@@ -1,3 +1,5 @@
 include README.upstream.md UPSTREAM.md GETTING_STARTED_JA.md VALIDATION.md
 include setup-windows.cmd start-windows.cmd start-jp.sh
+include tools/setup_windows.py
 include tests/ui_smoke.cjs
+include tests/windows_setup_smoke.ps1

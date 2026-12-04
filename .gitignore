@@ -5,6 +5,8 @@
 
 # Python
 .venv/
+.venv.backup-*/
+setup.log
 venv/
 __pycache__/
 *.egg-info/
@@ -19,6 +21,7 @@ openreel_jp_data/
 .pytest_cache/
 .ruff_cache/
 test-results/
+ci-logs/
 artifacts/
 *.partial.mp4
 
