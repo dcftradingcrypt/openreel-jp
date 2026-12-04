@@ -4,7 +4,7 @@
 
 確認日: 2026-12-05
 
-Linux / Python 3.12.16で **213件のPythonテストが通過**しました。動画の読み込み・切り出し・画像化・書き出しには実FFmpegを使い、AIのHTTP応答にはテスト用の応答を使っています。利用者のアカウントや有料APIは使用していません。
+Linux / Python 3.12.16とWindows / Python 3.12.10 x64で、**それぞれ218件のPythonテストが通過**しました。動画の読み込み・切り出し・画像化・書き出しには実FFmpegを使い、AIのHTTP応答にはテスト用の応答を使っています。利用者のアカウントや有料APIは使用していません。
 
 | 対象 | 確認内容 |
 | --- | --- |
@@ -24,7 +24,17 @@ Chromium / Playwrightで1440pxと390pxの実画面を確認しました。AI未�
 
 ### Windows配布版の確認
 
-配布用EXEをビルドして実行する [Windows portableの自動検証](.github/workflows/windows-portable.yml) を追加しました。検証ではアプリのPATHから外部PythonとFFmpegを外し、日本語を含むフォルダから起動します。画面内の準備操作でFFmpegを取得し、AI契約なしの動画取り込み・書き出し、終了・再起動、二重起動時の既存アプリ再利用を確認する構成です。実行結果は公開前にここへ追記します。
+**Windows Server 2025 / Python 3.12.10 x64で通過しました。** 配布用EXEをビルドして実行する [Windows portableの自動検証](.github/workflows/windows-portable.yml) では、アプリのPATHから外部PythonとFFmpegを外し、日本語を含むフォルダから起動しています。
+
+- 配布物内のHTML、暗号ライブラリ、yt-dlp-ejsのJavaScript、Deno 2.9.8の実行とライセンス同梱を確認。
+- アプリの準備APIからFFmpegを実ダウンロードし、SHA256照合・展開・実行まで確認。
+- AI契約なしで日本語名の実動画を取り込み、区間を指定し、MP4を書き出してダウンロード。
+- 正常終了・再起動で作業と動画処理ツールを復元。二重起動時は既存アプリを再利用。
+- その後、Windows上で218件のPythonテストが通過。
+
+最初の配布版検査で、Windows HTTPクライアントが日本語ファイル名をRFC 2047形式で送った場合に、動画の拡張子を判別できない問題を再現しました。ファイル名を復号してからパス・拡張子を検査するよう修正し、同じ検査と回帰テストが通過しています。
+
+[Windows配布版の実行結果とログ](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47443741229)（コード: `397c1eb8eaceb485eeb745a622bb4a5ebf5151d2`）。従来のソース版の初回セットアップと再実行も [別のWindows検査](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47443741284) で通過しました。公開用ワークフローはmainでも同じ検査を行い、成功後にZIPとSHA256一覧をReleaseへ添付します。
 
 ### 実測していないこと
 

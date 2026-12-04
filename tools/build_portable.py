@@ -75,6 +75,15 @@ def main() -> None:
     )
     notices = directory / "THIRD_PARTY_LICENSES"
     notices.mkdir(exist_ok=True)
+    python_license = next(
+        (path for path in (Path(sys.base_prefix) / "LICENSE.txt", Path(sys.base_prefix) / "LICENSE") if path.is_file()),
+        None,
+    )
+    if python_license is None:
+        raise RuntimeError("同梱するPythonのライセンス文書が見つかりません。")
+    python_notices = notices / "Python"
+    python_notices.mkdir(exist_ok=True)
+    shutil.copy2(python_license, python_notices / "LICENSE.txt")
     deno_notices = notices / "deno"
     deno_notices.mkdir(exist_ok=True)
     for filename in ("LICENSE.md", "MANIFEST.json", *(item["file"] for item in deno_manifest["third_party_licenses"])):
