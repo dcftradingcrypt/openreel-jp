@@ -12,7 +12,9 @@
 
 Linux / Python 3.12.16で、実セットアップhelperの再実行、依存修復、`pip check`、アプリの応答、FFmpeg双方の起動まで完了しました。**`python -m pytest -q` は79件通過**（既存54件＋セットアップ25件）。変更コードのRuff、wheelとソース配布のビルドも通過しています。
 
-Windows用の [自動検証](.github/workflows/windows-setup.yml) は、日本語・空白・括弧を含むフォルダで実際の `setup-windows.cmd` を実行します。初回、再実行、保存データと設定の保持、ローカルHTTP起動を対象とし、結果は [GitHub Actions](https://github.com/dcftradingcrypt/openreel-jp/actions/workflows/windows-setup.yml) に残します。
+**Windows Server 2025 / Python 3.12.10 x64でも通過しました。** 日本語・空白・括弧を含むフォルダで、実際の `setup-windows.cmd` による初回導入と再実行、正常な仮想環境・保存データ・`.env` の保持を確認しました。ローカルサーバーを起動し、画面・`/api/system`・`/api/jobs` がAPIキーなしでHTTP 200を返すことも確認しています。
+
+[Windowsでの実行結果とログ](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47423854659)（コード: `cfede1b0e5a5338818dd0a2bbcbc6af725fe657f`）。再実行用の [自動検証](.github/workflows/windows-setup.yml) も同梱しています。
 
 ## 0.2.0の検証記録
 
@@ -58,7 +60,7 @@ Windows用の [自動検証](.github/workflows/windows-setup.yml) は、日本�
 ## まだ実測していない範囲
 
 - **実際の Gemini API に動画を送る意味判定。** 開発環境に利用者の API キーがないため、モデルが日本語や動作をどのくらい正しく理解し、良い候補を選ぶかは未実測です。
-- **Windows 実機でのセットアップから完成まで。** Windows用の起動ファイルは同梱していますが、上の自動検査は Linux で実行しました。
+- **Windowsで実動画の分析から完成まで。** 0.2.0ではLinuxのみで検査しました。0.2.1でWindowsの初回セットアップ・再実行・アプリ起動は確認済みですが、実Gemini APIを含む動画分析から完成までの一連の処理は未実測です。
 - **YouTube からの実動画取得。** URLの受付・形式制限・取得処理を実装していますが、利用者の動画を取得するテストは行っていません。YouTube側の変更や動画ごとの取得制限に影響されます。
 
 標準の確認は全編最大1fps・候補最大8fpsです。細かな動作を見落とす可能性があり、全フレームの意味理解を保証する検査ではありません。候補と完成動画を再生して判断してください。
