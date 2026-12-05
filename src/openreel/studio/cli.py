@@ -7,8 +7,6 @@ import asyncio
 import json
 import os
 import sys
-import threading
-import webbrowser
 from pathlib import Path
 
 from .gemini_catalog import DEFAULT_GEMINI_MODEL
@@ -137,21 +135,11 @@ def main() -> None:
         )
         return
     if args.command == "serve":
-        import uvicorn
-
-        from openreel.studio.app import create_app
-
         if not 1024 <= args.port <= 65535:
             parser.error("ポート番号は1024〜65535で指定してください。")
-        app = create_app(args.data_dir)
-        url = f"http://127.0.0.1:{args.port}"
-        print(f"OpenReel JP: {url}", flush=True)
-        print("ブラウザを閉じても処理は続きます。この起動ウィンドウを閉じると停止します。", flush=True)
-        if not args.no_browser:
-            timer = threading.Timer(1.2, lambda: webbrowser.open(url))
-            timer.daemon = True
-            timer.start()
-        uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning", access_log=False)
+        from openreel.studio.desktop import run_desktop
+
+        run_desktop(args.data_dir, port=args.port, no_browser=args.no_browser)
     else:
         try:
             raise SystemExit(asyncio.run(run_job(args)))

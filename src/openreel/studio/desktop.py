@@ -37,7 +37,7 @@ class ExistingVersionMismatchError(RuntimeError):
             "ブラウザで次のURLを開いてください（起動中の版の終了操作用です）。\n"
             f"{url}\n\n"
             "その画面の「アプリを終了」を押し、終了後に使いたい実行ファイルを開き直してください。\n"
-            "ブラウザのタブを閉じるだけでは、アプリは終了しません。"
+            "旧版はタブを閉じただけでは終了しない場合があります。"
         )
 
 
@@ -166,10 +166,14 @@ def run_desktop(data_dir: Path, *, port: int = 8765, no_browser: bool = False) -
         listener = bind_listener(port)
         actual_port = listener.getsockname()[1]
         url = f"http://127.0.0.1:{actual_port}"
-        app = create_app(root, shutdown_callback=lambda: setattr(server, "should_exit", True))
+        app = create_app(
+            root, shutdown_callback=lambda: setattr(server, "should_exit", True),
+            auto_shutdown_on_browser_close=not no_browser,
+        )
         server = uvicorn.Server(uvicorn.Config(
             app, host="127.0.0.1", port=actual_port,
             access_log=False, log_config=None, log_level="warning", loop="asyncio", http="h11", ws="none",
+            timeout_graceful_shutdown=10,
         ))
         atomic_json(root / "instance.json", {"port": actual_port, "pid": os.getpid()})
 

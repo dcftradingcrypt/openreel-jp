@@ -1,4 +1,4 @@
-"""Local Japanese application. Analysis survives closing the browser tab."""
+"""Local Japanese application with optional browser-owned lifetime."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import html
 import json
 import shutil
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -85,17 +86,45 @@ class ChatGPTLoginRequest(RequestModel):
 
 
 def create_app(
-    data_dir: Path | str | None = None, *, shutdown_callback: Callable[[], None] | None = None
+    data_dir: Path | str | None = None, *, shutdown_callback: Callable[[], None] | None = None,
+    auto_shutdown_on_browser_close: bool = False,
 ) -> FastAPI:
     root = Path(data_dir) if data_dir is not None else default_data_dir()
     manager = JobManager(root)
     media_setup = MediaSetup(root)
+    auto_shutdown = auto_shutdown_on_browser_close and shutdown_callback is not None
+    stopping = asyncio.Event()
+    viewers: set[object] = set()
+    last_view_closed = time.monotonic()
+    has_viewed = False
+
+    def request_shutdown() -> None:
+        # Close presence streams before asking uvicorn to stop. Otherwise
+        # graceful HTTP shutdown could wait forever for a live EventSource.
+        if stopping.is_set():
+            return
+        stopping.set()
+        if shutdown_callback is not None:
+            shutdown_callback()
+
+    async def watch_browser() -> None:
+        while not stopping.is_set():
+            await asyncio.sleep(1)
+            grace = 15 if has_viewed else 90
+            if not viewers and time.monotonic() - last_view_closed >= grace:
+                request_shutdown()
+                return
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        watcher = asyncio.create_task(watch_browser()) if auto_shutdown else None
         try:
             yield
         finally:
+            stopping.set()
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
             await media_setup.close()
             await manager.shutdown()
 
@@ -183,6 +212,7 @@ def create_app(
             },
             "media_setup": media_setup.status(),
             "can_shutdown": shutdown_callback is not None,
+            "auto_shutdown_on_browser_close": auto_shutdown,
         }
 
     @app.post("/api/setup/media")
@@ -191,12 +221,40 @@ def create_app(
             raise ValueError("作業を停止してから動画処理の準備を行ってください。")
         return media_setup.start()
 
+    @app.get("/api/browser-presence")
+    async def browser_presence():
+        if not auto_shutdown or stopping.is_set():
+            # EventSource treats 204 as a permanent stop, not an error loop.
+            return Response(status_code=204)
+
+        async def events():
+            nonlocal has_viewed, last_view_closed
+            connection = object()
+            viewers.add(connection)
+            has_viewed = True
+            try:
+                # The browser owns this HTTP connection. No JS heartbeat
+                # timer is required, so background-tab timer throttling does
+                # not cause false exits. Disconnect cancels the generator.
+                yield "retry: 1000\n: connected\n\n"
+                while not stopping.is_set():
+                    try:
+                        await asyncio.wait_for(stopping.wait(), timeout=3)
+                    except TimeoutError:
+                        yield ": heartbeat\n\n"
+            finally:
+                viewers.discard(connection)
+                if not viewers:
+                    last_view_closed = time.monotonic()
+
+        return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
     @app.post("/api/shutdown")
     async def shutdown():
         if shutdown_callback is None:
             raise ValueError("起動したターミナルからアプリを終了してください。")
         # The response reaches the page before uvicorn starts graceful shutdown.
-        asyncio.get_running_loop().call_later(0.3, shutdown_callback)
+        asyncio.get_running_loop().call_later(0.3, request_shutdown)
         return {"stopping": True, "message": "作業を保存して終了します。"}
 
     @app.post("/api/chatgpt/login")
