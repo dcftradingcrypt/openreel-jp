@@ -12,7 +12,9 @@ import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from openreel.studio import __version__
 from openreel.studio.chatgpt_auth import ChatGPTAuth
+from openreel.studio.gemini_catalog import DEFAULT_GEMINI_MODEL, GEMINI_API_VERSION
 from openreel.studio.models import AnalysisReport, Candidate, Span, StudioSettings
 from openreel.studio.runtime import configure_media_path, download_command
 from openreel.studio.store import ACTIVE_STATUSES, JobStore, now
@@ -97,7 +99,7 @@ class JobManager:
         configure_media_path(self.store.root)
         self.chatgpt_auth = ChatGPTAuth(self.store.root)
         self.api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
-        self.default_model = os.environ.get("OPENREEL_JP_MODEL", "gemini-2.5-flash")
+        self.default_model = os.environ.get("OPENREEL_JP_MODEL", DEFAULT_GEMINI_MODEL)
         self.tasks: dict[str, asyncio.Task] = {}
         self.gate = asyncio.Semaphore(1)
 
@@ -119,6 +121,7 @@ class JobManager:
         for field in (
             "provider", "operation", "operation_label", "code", "exception_type", "model", "sdk_version",
             "provider_status", "provider_reason",
+            "api_version", "resource_kind", "model_check", "file_check", "finish_reason", "app_version",
         ):
             value = diagnostic.get(field)
             if isinstance(value, str) and value.strip():
@@ -129,6 +132,9 @@ class JobManager:
         retryable = diagnostic.get("retryable")
         if type(retryable) is bool:
             details["retryable"] = retryable
+        for field in ("model_available", "file_available"):
+            if type(diagnostic.get(field)) is bool:
+                details[field] = diagnostic[field]
         return details or None
 
     def require_key(self) -> None:
@@ -206,6 +212,8 @@ class JobManager:
             "warnings": [],
             "error": None,
             "error_details": None,
+            "model_history": [],
+            "analysis_model": None,
             "created_at": now(),
             "updated_at": now(),
             "resume_action": "manual" if settings.provider == "manual" else "analyze",
@@ -323,6 +331,7 @@ class JobManager:
                     if await asyncio.to_thread(fingerprint, source) != current_hash:
                         raise RuntimeError("分析中に元動画が変更されました。元動画を閉じて再開してください。")
                     job["report"] = report.model_dump(mode="json")
+                    job["analysis_model"] = settings.model
                     job["status"] = "ready"
                     job["stage"] = (
                         "候補を確認して書き出してください" if report.candidates else "条件に合う候補がありませんでした"
@@ -368,9 +377,8 @@ class JobManager:
             # generic failure. Analysis results and their cache remain untouched.
             job["stage"] = self.safe_error(ValueError(job.get("stage") or "処理を開始しています"))
             job["error"] = self.safe_error(error)
-            job["error_details"] = self.safe_error_details(getattr(error, "diagnostic", None))
-            if job["error_details"]:
-                job["error_details"]["stage"] = job["stage"]
+            job["error_details"] = self.safe_error_details(getattr(error, "diagnostic", None)) or {}
+            job["error_details"].update(stage=job["stage"], app_version=__version__)
             self.store.save(job)
 
     async def _render(self, job: dict, source: Path, settings: StudioSettings, work: Path) -> None:
@@ -384,16 +392,37 @@ class JobManager:
             old = job["exports"].get(candidate_id, {})
             if old.get("status") == "completed" and Path(old.get("path", "")).is_file():
                 continue
-            await self.update_progress(job, f"{index + 1}/{len(pending)}本目を書き出しています", index / len(pending))
             destination = self.store.job_dir(job["id"]) / "exports" / f"{candidate_id}.mp4"
-            qc = await render_candidate(source, destination, candidate, settings)
-            result = {
-                "status": "rendered",
-                "path": str(destination),
-                "url": f"/api/jobs/{job['id']}/clips/{candidate_id}",
-                "qc": qc,
-                "review": {"status": "not_run", "reason": "映像AIによる完成確認は未実施です。"},
-            }
+            old_qc = old.get("qc") or {}
+            reusable = (
+                old.get("status") == "rendered"
+                and old_qc.get("ok") is True and old_qc.get("full_decode") is True
+                and old_qc.get("segments") == [span.model_dump() for span in candidate.segments]
+                and old_qc.get("layout") == settings.layout
+                and old_qc.get("aspect_ratio") == settings.aspect_ratio
+                and old.get("path") == str(destination)
+                and destination.is_file()
+                and isinstance(old.get("render_fingerprint"), str)
+                and await asyncio.to_thread(fingerprint, destination) == old["render_fingerprint"]
+            )
+            if reusable:
+                result = old
+                await self.update_progress(
+                    job, f"{index + 1}/{len(pending)}本目の保存済み動画を再利用しています", index / len(pending)
+                )
+            else:
+                await self.update_progress(
+                    job, f"{index + 1}/{len(pending)}本目を書き出しています", index / len(pending)
+                )
+                qc = await render_candidate(source, destination, candidate, settings)
+                result = {
+                    "status": "rendered",
+                    "path": str(destination),
+                    "url": f"/api/jobs/{job['id']}/clips/{candidate_id}",
+                    "qc": qc,
+                    "render_fingerprint": await asyncio.to_thread(fingerprint, destination),
+                    "review": {"status": "not_run", "reason": "映像AIによる完成確認は未実施です。"},
+                }
             job["exports"][candidate_id] = result
             self.store.save(job)
             if settings.review_export:
@@ -412,7 +441,10 @@ class JobManager:
                     cancelled=lambda: job["status"] == "cancelled",
                     backend_factory=self.backend_factory(settings),
                 )
-                result["review"] = review
+                result["review"] = {
+                    **review, "provider": settings.provider, "model": settings.model, "checked_at": now(),
+                    **({"api_version": GEMINI_API_VERSION} if settings.provider == "gemini" else {}),
+                }
                 job["report"]["model_calls"] = review.get("total_model_calls", job["report"].get("model_calls", 0))
             result["status"] = "completed"
             self.store.save(job)
@@ -429,7 +461,7 @@ class JobManager:
             job["stage"] = "書き出しが完了しました。再生して仕上がりを確認してください。"
         job["progress"] = 1.0
 
-    def resume(self, job_id: str, max_model_calls: int | None = None) -> dict:
+    def resume(self, job_id: str, max_model_calls: int | None = None, model: str | None = None) -> dict:
         job = self.store.get(job_id)
         if self.active(job_id):
             raise ValueError("この作業は処理中です。")
@@ -439,11 +471,32 @@ class JobManager:
         if action == "analyze" or job["settings"].get("review_export"):
             if job["settings"].get("provider", "gemini") == "gemini":
                 self.require_key()
+        previous = StudioSettings.model_validate(job["settings"])
+        if model is not None and previous.provider != "gemini":
+            raise ValueError("再開時のモデル変更はGeminiの作業で利用できます。")
+        changes = {}
         if max_model_calls is not None:
-            settings = StudioSettings.model_validate({**job["settings"], "max_model_calls": max_model_calls})
-            job["settings"] = settings.model_dump(mode="json")
+            changes["max_model_calls"] = max_model_calls
+        if model is not None:
+            changes["model"] = model
+        settings = StudioSettings.model_validate({**job["settings"], **changes})
+        if settings.model != previous.model:
+            job.setdefault("model_history", []).append({
+                "from_model": previous.model, "to_model": settings.model, "action": action, "changed_at": now(),
+            })
+            if job.get("report") and not job.get("analysis_model"):
+                job["analysis_model"] = previous.model
+            for export in job.get("exports", {}).values():
+                review = export.get("review")
+                if isinstance(review, dict) and review.get("status") not in (None, "not_run"):
+                    review.setdefault("model", previous.model)
+                    review.setdefault("provider", previous.provider)
+        job["settings"] = settings.model_dump(mode="json")
         job["status"] = "queued"
-        job["stage"] = "保存済みの工程から再開します"
+        job["stage"] = (
+            "選んだモデルで内容を確認し直します" if settings.model != previous.model and action == "analyze"
+            else "保存済みの工程から再開します"
+        )
         job["error"] = None
         job["error_details"] = None
         self.store.save(job)

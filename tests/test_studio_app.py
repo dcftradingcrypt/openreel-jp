@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from openreel.studio import analysis
+from openreel.studio import __version__, analysis
 from openreel.studio.app import create_app
 from openreel.studio.jobs import JobManager, youtube_url
 from openreel.studio.models import AnalysisReport, Candidate, Span, StudioSettings
@@ -90,6 +90,7 @@ async def editor(tmp_path, monkeypatch):
     manager = app.state.manager
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         yield client, manager
+    await app.state.connection_check.close()
     await manager.shutdown()
 
 
@@ -234,7 +235,9 @@ async def test_server_restart_requires_key_but_preserves_job_and_resume_budget(e
 
     monkeypatch.setattr(analysis, "analyze_video", blocking_analysis)
     await client.post("/api/connection", json={"api_key": TEST_KEY})
-    job = manager.create(StudioSettings(min_seconds=0.5, max_seconds=3), source=str(silent_video))
+    job = manager.create(
+        StudioSettings(model="gemini-2.5-flash", min_seconds=0.5, max_seconds=3), source=str(silent_video)
+    )
     await asyncio.wait_for(entered.wait(), 10)
     assert (await client.delete("/api/connection")).status_code == 400
     await manager.shutdown()
@@ -321,13 +324,16 @@ async def test_gemini_failure_keeps_stage_and_safe_details_then_clears_on_resume
         )
 
     monkeypatch.setattr(analysis, "analyze_video", failed_analysis)
-    job = manager.create(StudioSettings(min_seconds=0.5, max_seconds=3), source=str(silent_video))
+    job = manager.create(
+        StudioSettings(model="gemini-2.5-flash", min_seconds=0.5, max_seconds=3), source=str(silent_video)
+    )
     await manager.tasks[job["id"]]
     assert job["status"] == "failed" and job["stage"] == stage
     assert job["progress"] == 0.25 and job["report"] is None
     details = job["error_details"]
     assert details["operation"] == "generate" and details["http_status"] == 400
     assert details["stage"] == stage and details["provider_status"] == "INVALID_ARGUMENT"
+    assert details["app_version"] == __version__
     assert "raw_response" not in details and "request_url" not in details
     persisted = (manager.store.job_dir(job["id"]) / "job.json").read_text(encoding="utf-8")
     assert TEST_KEY not in persisted and "private video description" not in persisted
@@ -356,6 +362,28 @@ async def test_diagnostic_allowlist_rejects_unknown_fields_and_redacts_known_val
     assert manager.safe_error_details(None) is None
 
 
+async def test_legacy_failed_job_preserves_original_message_and_unknown_error_version(editor):
+    client, manager = editor
+    message = (
+        "選択したGeminiモデル、または送信済み動画が見つかりません。"
+        "再開しても同じ場合は、接続設定で利用できるモデルを選び、"
+        "新しい作業として動画を読み込んでください。"
+    )
+    job = {
+        "id": "a" * 32, "status": "failed", "error": message,
+        "settings": {"provider": "gemini", "model": "gemini-2.5-flash"},
+        "error_details": {"code": "GEMINI_RESOURCE_NOT_FOUND", "http_status": 404},
+    }
+    manager.store.save(job)
+    response = await client.get(f"/api/jobs/{job['id']}")
+    assert response.status_code == 200
+    assert response.json()["error"] == message
+    assert "app_version" not in response.json()["error_details"]
+    reloaded = JobStore(manager.store.root).get(job["id"])
+    assert reloaded["error"] == message
+    assert "app_version" not in reloaded["error_details"]
+
+
 async def test_gemini_model_listing_failure_returns_safe_specific_message(editor, monkeypatch):
     from google import genai
     from google.genai.errors import ClientError
@@ -374,6 +402,176 @@ async def test_gemini_model_listing_failure_returns_safe_specific_message(editor
     assert response.status_code == 502
     assert "APIキーを受け付けませんでした" in response.json()["detail"]
     assert TEST_KEY not in response.text and "private" not in response.text
+
+
+async def test_resume_changes_model_only_when_requested_and_keeps_job_data(editor, silent_video, monkeypatch):
+    client, manager = editor
+    await client.post("/api/connection", json={"api_key": TEST_KEY})
+
+    async def failed_analysis(**kwargs):
+        raise analysis.StudioAnalysisError("このモデルは利用できません。")
+
+    monkeypatch.setattr(analysis, "analyze_video", failed_analysis)
+    job = manager.create(StudioSettings(model="gemini-2.5-flash"), source=str(silent_video))
+    await manager.tasks[job["id"]]
+    work = manager.store.job_dir(job["id"]) / "analysis"
+    old_cache = work / "response-cache" / "old-model" / "saved.json"
+    old_cache.parent.mkdir(parents=True)
+    old_cache.write_text('{"result":"kept"}')
+    budget = work / "model-usage.json"
+    budget.write_text('{"model_calls":7}')
+    source = job["source"]
+    monkeypatch.setattr(analysis, "analyze_video", fake_analysis)
+    response = await client.post(
+        f"/api/jobs/{job['id']}/resume", json={"model": "gemini-3.8-flash", "max_model_calls": 100},
+    )
+    assert response.status_code == 200
+    await manager.tasks[job["id"]]
+    assert job["status"] == "ready" and job["source"] == source
+    assert len(manager.store.all()) == 1
+    assert job["settings"]["model"] == "gemini-3.8-flash"
+    assert job["analysis_model"] == "gemini-3.8-flash"
+    assert job["model_history"][0]["from_model"] == "gemini-2.5-flash"
+    assert job["model_history"][0]["to_model"] == "gemini-3.8-flash"
+    assert job["model_history"][0]["action"] == "analyze"
+    assert old_cache.read_text() == '{"result":"kept"}'
+    assert json.loads(budget.read_text())["model_calls"] == 7
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+async def test_review_resume_preserves_candidates_and_reuses_only_unchanged_render(
+    editor, silent_video, monkeypatch, tamper,
+):
+    from openreel.studio import media
+
+    client, manager = editor
+    render_calls = []
+    original_render = media.render_candidate
+
+    async def count_render(*args, **kwargs):
+        render_calls.append(1)
+        return await original_render(*args, **kwargs)
+
+    async def failed_review(**kwargs):
+        raise analysis.StudioAnalysisError("完成動画の確認で一時的に停止しました。")
+
+    monkeypatch.setattr(media, "render_candidate", count_render)
+    monkeypatch.setattr(analysis, "review_export", failed_review)
+    job = await create_ready(client, manager, silent_video, model="gemini-2.5-flash")
+    original_candidates = json.dumps(job["report"]["candidates"], sort_keys=True)
+    await client.post(f"/api/jobs/{job['id']}/render", json={"candidate_ids": ["scene-1"]})
+    await manager.tasks[job["id"]]
+    assert job["status"] == "failed" and job["resume_action"] == "render"
+    saved = job["exports"]["scene-1"]
+    assert saved["status"] == "rendered" and saved["render_fingerprint"]
+    if tamper:
+        Path(saved["path"]).write_bytes(b"changed-after-failure")
+
+    async def passed_review(**kwargs):
+        assert kwargs["settings"].model == "gemini-3.8-flash"
+        assert kwargs["video"].stat().st_size > 1000
+        return {"status": "passed", "reason": "確認済み", "total_model_calls": 4}
+
+    monkeypatch.setattr(analysis, "review_export", passed_review)
+    response = await client.post(f"/api/jobs/{job['id']}/resume", json={"model": "gemini-3.8-flash"})
+    assert response.status_code == 200
+    await manager.tasks[job["id"]]
+    assert job["status"] == "completed"
+    assert len(render_calls) == (2 if tamper else 1)
+    assert json.dumps(job["report"]["candidates"], sort_keys=True) == original_candidates
+    assert job["analysis_model"] == "gemini-2.5-flash"
+    assert job["model_history"][0]["action"] == "render"
+    assert job["exports"]["scene-1"]["review"]["model"] == "gemini-3.8-flash"
+    assert job["exports"]["scene-1"]["review"]["api_version"] == "v1"
+
+
+async def test_live_check_is_explicit_scoped_and_blocks_overlapping_gemini_jobs(editor, silent_video, monkeypatch):
+    from openreel.studio import connection_check as checks
+
+    client, manager = editor
+    checker = client._transport.app.state.connection_check
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def sample(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"sample")
+
+    class Backend:
+        cleanup_warnings = []
+        operation = "generate"
+
+        def __init__(self, api_key, model, **kwargs):
+            assert api_key == TEST_KEY
+            calls.append(model)
+
+        async def prepare(self):
+            pass
+
+        async def generate(self, schema, prompt, video, fps, reserve, cancelled):
+            reserve()
+            entered.set()
+            await release.wait()
+            return schema(window_summary="色の図形が動く", events=[], warnings=[])
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(checks, "create_sample", sample)
+    monkeypatch.setattr(checks, "_GeminiBackend", Backend)
+    await client.post("/api/connection", json={"api_key": TEST_KEY})
+    status = await client.get("/api/connection/check", params={"model": "gemini-3.8-flash"})
+    assert status.json()["status"] == "idle" and calls == []
+    start = await client.post("/api/connection/check", json={"model": "gemini-3.8-flash"})
+    assert start.status_code == 200 and start.json()["active"] is True
+    await asyncio.wait_for(entered.wait(), 5)
+    duplicate = await client.post("/api/connection/check", json={"model": "gemini-3.8-flash"})
+    assert duplicate.status_code == 400 and calls == ["gemini-3.8-flash"]
+    blocked = await client.post("/api/jobs", json={"input_path": str(silent_video)})
+    assert blocked.status_code == 400 and "接続確認" in blocked.text
+    other = (await client.get("/api/connection/check", params={"model": "gemini-3.6-flash"})).json()
+    assert other["status"] == "idle" and other["active"] is True
+    assert other["active_model"] == "gemini-3.8-flash"
+    release.set()
+    await checker.task
+    result = (await client.get("/api/connection/check", params={"model": "gemini-3.8-flash"})).json()
+    assert result["status"] == "passed" and result["model_calls"] == 1
+    assert result["scope"] == "sample_video" and result["full_job_verified"] is False
+    assert TEST_KEY not in json.dumps(result)
+    await client.post("/api/connection", json={"api_key": "different-test-key"})
+    changed = await client.get("/api/connection/check", params={"model": "gemini-3.8-flash"})
+    assert changed.json()["status"] == "idle"
+    assert manager.store.all() == []
+
+
+async def test_key_change_rechecks_running_jobs_after_waiting_for_check_cleanup(editor, silent_video, monkeypatch):
+    client, manager = editor
+    checker = client._transport.app.state.connection_check
+    await client.post("/api/connection", json={"api_key": TEST_KEY})
+    cancelling, allow_cancel, analyzing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_cancel = checker.cancel
+
+    async def delayed_cancel():
+        cancelling.set()
+        await allow_cancel.wait()
+        return await original_cancel()
+
+    async def blocking_analysis(**kwargs):
+        analyzing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(checker, "cancel", delayed_cancel)
+    monkeypatch.setattr(analysis, "analyze_video", blocking_analysis)
+    change = asyncio.create_task(client.post("/api/connection", json={"api_key": "new-key"}))
+    await asyncio.wait_for(cancelling.wait(), 5)
+    created = await client.post("/api/jobs", json={"input_path": str(silent_video)})
+    assert created.status_code == 201
+    await asyncio.wait_for(analyzing.wait(), 5)
+    allow_cancel.set()
+    response = await change
+    assert response.status_code == 400
+    assert manager.api_key == TEST_KEY
+    await manager.cancel(created.json()["id"])
 
 
 def test_only_single_youtube_video_urls_are_allowed():

@@ -382,14 +382,21 @@ async def test_real_backend_cleans_uploaded_file_on_failure(tmp_path, failure):
         error.code = 429
         raise error
 
+    async def get_model(**kwargs):
+        return SimpleNamespace(supported_actions=["generateContent"])
+
     backend = object.__new__(analysis._GeminiBackend)
     backend.types = types
     backend.model = "fixture-model"
+    backend._prepared = False
+    backend._prepare_lock = asyncio.Lock()
+    backend.max_output_tokens = None
+    backend.thinking_level = None
     backend.cleanup_warnings = []
     backend.client = SimpleNamespace(
         aio=SimpleNamespace(
             files=SimpleNamespace(upload=upload, delete=delete),
-            models=SimpleNamespace(generate_content=generate_content),
+            models=SimpleNamespace(generate_content=generate_content, get=get_model),
         )
     )
     expected = asyncio.CancelledError if failure == "cancel" else analysis.StudioAnalysisError

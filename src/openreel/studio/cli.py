@@ -11,6 +11,8 @@ import threading
 import webbrowser
 from pathlib import Path
 
+from .gemini_catalog import DEFAULT_GEMINI_MODEL
+
 
 def arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="openreel-jp", description="動画の内容から、筋の通るショートを作ります。")
@@ -24,7 +26,7 @@ def arguments() -> argparse.ArgumentParser:
     run.add_argument("--data-dir", type=Path, default=Path("openreel_jp_data"))
     run.add_argument("--settings", type=Path, help="StudioSettings形式のJSON")
     run.add_argument("--mode", choices=["visual", "speech", "mixed"], default="visual")
-    run.add_argument("--model", default=os.environ.get("OPENREEL_JP_MODEL", "gemini-2.5-flash"))
+    run.add_argument("--model", default=os.environ.get("OPENREEL_JP_MODEL", DEFAULT_GEMINI_MODEL))
     run.add_argument("--max-seconds", type=float, default=60)
     run.add_argument("--clips", type=int, default=3)
     run.add_argument("--instructions", default="")
@@ -34,6 +36,10 @@ def arguments() -> argparse.ArgumentParser:
     resume.add_argument("job_id")
     resume.add_argument("--data-dir", type=Path, default=Path("openreel_jp_data"))
     resume.add_argument("--max-model-calls", type=int, help="保存済み結果を保ち、API呼び出し上限を変更する（最大200）")
+    resume.add_argument(
+        "--model",
+        help="Geminiモデルを明示変更。同じ動画・作業IDで必要な内容を確認し直します（累計呼出し数は保持）",
+    )
     sub.add_parser("doctor", help="起動に必要な環境を確認する")
     return parser
 
@@ -45,7 +51,7 @@ async def run_job(args) -> int:
     manager = JobManager(args.data_dir)
     try:
         if args.command == "resume":
-            job = manager.resume(args.job_id, max_model_calls=args.max_model_calls)
+            job = manager.resume(args.job_id, max_model_calls=args.max_model_calls, model=args.model)
         else:
             data = (
                 json.loads(args.settings.read_text(encoding="utf-8"))

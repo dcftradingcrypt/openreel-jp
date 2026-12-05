@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .gemini_catalog import DEFAULT_GEMINI_MODEL
+
 
 class StudioModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -19,7 +21,7 @@ class StudioSettings(StudioModel):
     provider: Literal["gemini", "chatgpt", "manual"] = "gemini"
     mode: Literal["visual", "speech", "mixed"] = "visual"
     instructions: str = Field(default="", max_length=12000)
-    model: str = Field(default="gemini-2.5-flash", min_length=1, max_length=200)
+    model: str = Field(default=DEFAULT_GEMINI_MODEL, min_length=1, max_length=200)
     min_seconds: float = Field(default=8, gt=0, le=180)
     max_seconds: float = Field(default=60, gt=0, le=180)
     max_clips: int = Field(default=3, ge=1, le=8)

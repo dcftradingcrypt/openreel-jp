@@ -6,9 +6,12 @@ import re
 from importlib import metadata
 from typing import Any
 
+from .gemini_catalog import GEMINI_API_VERSION
+
 GEMINI_OPERATIONS = {
     "prepare": "接続の準備",
     "models": "モデル一覧の取得",
+    "model_check": "モデルの利用情報の確認",
     "upload": "動画の送信",
     "processing": "Google側での動画の読み込み",
     "generate": "AIによる内容の確認",
@@ -53,7 +56,7 @@ def _chain_names(error: BaseException) -> set[str]:
     return names
 
 
-def _status_code(error: BaseException) -> int | None:
+def gemini_http_status(error: BaseException) -> int | None:
     for value in (
         getattr(error, "code", None), getattr(error, "status_code", None),
         getattr(getattr(error, "response", None), "status_code", None),
@@ -88,8 +91,44 @@ def _api_fields(error: BaseException) -> tuple[str | None, str | None]:
     return status, None
 
 
+def gemini_resource_kind(error: BaseException, *, operation: str) -> str:
+    """Classify a 404 using known fields; never copy resource names or text."""
+    if gemini_http_status(error) != 404:
+        return "unknown"
+    if operation in {"model_check", "models"}:
+        return "model"
+    if operation == "processing":
+        return "file"
+    kinds: set[str] = set()
+    payload = getattr(error, "details", None)
+    if isinstance(payload, dict):
+        body = payload.get("error", payload)
+        details = body.get("details", []) if isinstance(body, dict) else []
+        if isinstance(details, list):
+            for detail in details[:20]:
+                if not isinstance(detail, dict) or detail.get("@type") != "type.googleapis.com/google.rpc.ResourceInfo":
+                    continue
+                resource_type = detail.get("resourceType", detail.get("resource_type", ""))
+                resource_name = detail.get("resourceName", detail.get("resource_name", ""))
+                for kind, plural in (("model", "models"), ("file", "files")):
+                    if isinstance(resource_type, str) and re.search(r"[./]" + kind + r"$", resource_type, re.I):
+                        kinds.add(kind)
+                    if isinstance(resource_name, str) and re.match(r"^" + plural + r"/[A-Za-z0-9._-]+$", resource_name):
+                        kinds.add(kind)
+    message = getattr(error, "message", None)
+    if isinstance(message, str):
+        hint = message.lower()[:16000]
+        missing = r"(?:not found|not exist|not available|not supported|expired)"
+        if re.search(r"\bmodels/[a-z0-9._-]+.{0,160}" + missing, hint):
+            kinds.add("model")
+        if re.search(r"\b(?:file\b|files/)[^\n]{0,250}" + missing, hint):
+            kinds.add("file")
+    return next(iter(kinds)) if len(kinds) == 1 else "unknown"
+
+
 def describe_gemini_error(
-    error: BaseException, *, operation: str, model: str
+    error: BaseException, *, operation: str, model: str,
+    resource_kind: str | None = None, model_check: str = "not_applicable", file_check: str = "not_applicable",
 ) -> tuple[str, dict[str, Any]]:
     """Return fixed Japanese guidance and an allowlisted, copyable diagnostic.
 
@@ -98,12 +137,17 @@ def describe_gemini_error(
     """
     operation = operation if operation in GEMINI_OPERATIONS else "unknown"
     label = GEMINI_OPERATIONS[operation]
-    status_code = _status_code(error)
+    status_code = gemini_http_status(error)
     status, reason = _api_fields(error)
     names = _chain_names(error)
     provider_message = getattr(error, "message", None)
     # Inspect only for fixed patterns; never retain or echo any provider text.
     hint = provider_message.lower()[:16000] if isinstance(provider_message, str) else ""
+    if resource_kind not in {"model", "file", "unknown"}:
+        resource_kind = gemini_resource_kind(error, operation=operation)
+    check_states = {"available", "not_found", "failed", "not_applicable"}
+    model_check = model_check if model_check in check_states else "failed"
+    file_check = file_check if file_check in check_states else "failed"
     retryable = False
 
     if reason in {"API_KEY_INVALID", "API_KEY_EXPIRED", "API_KEY_NOT_FOUND"} or (
@@ -136,16 +180,23 @@ def describe_gemini_error(
         if operation == "models":
             code = "GEMINI_MODEL_CATALOG_NOT_FOUND"
             message = "Geminiのモデル一覧が見つかりません（HTTP 404）。アプリを最新版に更新してから再取得してください。"
-        elif operation == "generate":
+        elif resource_kind == "model":
             code = "GEMINI_MODEL_NOT_FOUND"
             message = (
-                "選択したGeminiモデル、または送信済み動画が見つかりません。再開しても同じ場合は、"
-                "接続設定で利用できるモデルを選び、新しい作業として動画を読み込んでください。"
+                "選択したGeminiモデルで解析を開始できません（HTTP 404）。"
+                "この作業の「再開に使うモデル」で別のモデルを選び、続きから再開してください。"
             )
-        else:
+        elif resource_kind == "file":
             code = "GEMINI_FILE_NOT_FOUND"
             message = "Geminiに送った一時動画が見つかりません。続きから再開すると、必要な動画区間を送り直します。"
             retryable = True
+        else:
+            code = "GEMINI_RESOURCE_NOT_FOUND"
+            message = (
+                "Geminiが解析に必要な情報を参照できませんでした（HTTP 404）。"
+                "モデルと動画のどちらが原因かは特定できていません。"
+                "エラーの詳細を確認し、この作業から接続確認または再開を行ってください。"
+            )
     elif status_code in (408, 504) or names & {"TimeoutError", "TimeoutException"}:
         code = "GEMINI_TIMEOUT"
         message = f"Geminiの{label}が時間内に完了しませんでした。少し待ってから、続きから再開してください。"
@@ -213,6 +264,10 @@ def describe_gemini_error(
         "model": model if re.fullmatch(r"(?:models/)?gemini-[A-Za-z0-9._-]{1,100}", model) else "unknown",
         "sdk_version": sdk_version,
         "retryable": retryable,
+        "api_version": GEMINI_API_VERSION,
+        "resource_kind": resource_kind,
+        "model_check": model_check,
+        "file_check": file_check,
     }
     if status:
         diagnostic["provider_status"] = status

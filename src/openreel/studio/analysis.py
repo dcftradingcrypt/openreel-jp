@@ -18,7 +18,8 @@ from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .gemini_errors import GEMINI_OPERATIONS, describe_gemini_error
+from .gemini_catalog import GEMINI_API_VERSION
+from .gemini_errors import GEMINI_OPERATIONS, describe_gemini_error, gemini_http_status, gemini_resource_kind
 from .models import AnalysisReport, Candidate, Evidence, Span, StudioSettings
 from .prompts import PROMPT_VERSION, detail_prompt, review_prompt, scan_prompt, synthesis_prompt
 
@@ -26,6 +27,8 @@ Progress = Callable[[str, float], Awaitable[None]]
 Cancelled = Callable[[], bool]
 ResponseT = TypeVar("ResponseT", bound=BaseModel)
 _BUDGET_LOCK = threading.Lock()
+_GEMINI_MODEL_TIMEOUT = 30
+_GEMINI_PROBE_TIMEOUT = 10
 
 
 class StudioAnalysisError(RuntimeError):
@@ -214,7 +217,10 @@ class _CallBudget:
 
 
 class _GeminiBackend:
-    def __init__(self, api_key: str, model: str):
+    def __init__(
+        self, api_key: str, model: str, *, max_output_tokens: int | None = None,
+        thinking_level: Literal["LOW"] | None = None,
+    ):
         if not api_key.strip():
             raise StudioAnalysisError("Gemini APIキーを設定してください。")
         try:
@@ -226,11 +232,21 @@ class _GeminiBackend:
             ) from error
         self.types = types
         self.model = model
+        if max_output_tokens is not None and (type(max_output_tokens) is not int or max_output_tokens <= 0):
+            raise ValueError("max_output_tokens must be a positive integer")
+        if thinking_level not in (None, "LOW"):
+            raise ValueError("Only the optional LOW thinking level is supported for connection checks")
+        self.max_output_tokens = max_output_tokens
+        self.thinking_level = thinking_level
+        self._prepared = False
+        self._prepare_lock = asyncio.Lock()
         self.operation = "prepare"
         try:
             self.client = genai.Client(
                 api_key=api_key.strip(),
+                vertexai=False,
                 http_options=types.HttpOptions(
+                    api_version=GEMINI_API_VERSION,
                     timeout=180_000,
                     retry_options=types.HttpRetryOptions(attempts=1),
                 ),
@@ -245,6 +261,68 @@ class _GeminiBackend:
             raise StudioAnalysisError(message, diagnostic=diagnostic) from None
         self.cleanup_warnings: list[str] = []
 
+    async def prepare(self) -> None:
+        """Read model metadata before video work, without claiming inference works."""
+        if self._prepared:
+            return
+        async with self._prepare_lock:
+            if self._prepared:
+                return
+            self.operation = "model_check"
+            try:
+                model = await asyncio.wait_for(
+                    self.client.aio.models.get(model=self.model), timeout=_GEMINI_MODEL_TIMEOUT,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                message, diagnostic = describe_gemini_error(
+                    error, operation="model_check", model=self.model,
+                    model_check="not_found" if gemini_http_status(error) == 404 else "failed",
+                )
+                raise StudioAnalysisError(message, diagnostic=diagnostic) from None
+            if "generateContent" not in (getattr(model, "supported_actions", None) or []):
+                _, diagnostic = describe_gemini_error(
+                    ValueError("unsupported model operation"), operation="model_check", model=self.model,
+                    resource_kind="model", model_check="available",
+                )
+                diagnostic["code"] = "GEMINI_MODEL_UNSUPPORTED"
+                raise StudioAnalysisError(
+                    "このモデルが解析要求に対応していることを確認できません。"
+                    "この作業の「再開に使うモデル」で動画分析用のモデルを選んでください。",
+                    diagnostic=diagnostic,
+                )
+            self._prepared = True
+
+    async def _probe_missing_resource(self, error: BaseException, uploaded: Any) -> dict[str, str]:
+        """Bounded metadata reads diagnose 404s; they never prove generation access."""
+        async def inspect_resource(kind: str) -> str:
+            if kind == "file" and (uploaded is None or not getattr(uploaded, "name", None)):
+                return "not_applicable"
+            try:
+                request = (
+                    self.client.aio.models.get(model=self.model)
+                    if kind == "model" else self.client.aio.files.get(name=uploaded.name)
+                )
+                await asyncio.wait_for(request, timeout=_GEMINI_PROBE_TIMEOUT)
+                return "available"
+            except asyncio.CancelledError:
+                raise
+            except Exception as failure:
+                return "not_found" if gemini_http_status(failure) == 404 else "failed"
+
+        model_check, file_check = await asyncio.gather(inspect_resource("model"), inspect_resource("file"))
+        kind = gemini_resource_kind(error, operation="generate")
+        if kind == "unknown":
+            if model_check == "not_found" and file_check in {"available", "not_applicable"}:
+                kind = "model"
+            elif file_check == "not_found" and model_check == "available":
+                kind = "file"
+            elif file_check == "not_applicable":
+                # This request contains text only: it has no uploaded-file reference.
+                kind = "model"
+        return {"resource_kind": kind, "model_check": model_check, "file_check": file_check}
+
     async def generate(
         self,
         schema: type[ResponseT],
@@ -257,6 +335,9 @@ class _GeminiBackend:
         uploaded = None
         self.operation = "prepare"
         try:
+            _check_cancelled(cancelled)
+            await self.prepare()
+            _check_cancelled(cancelled)
             contents: list[Any] = []
             if video is not None:
                 if video.stat().st_size >= 2 * 1024**3:
@@ -284,6 +365,7 @@ class _GeminiBackend:
                 contents.append(
                     self.types.Part(
                         file_data=self.types.FileData(file_uri=uploaded.uri, mime_type="video/mp4"),
+                        media_processing="STATIC",
                         video_metadata=self.types.VideoMetadata(fps=min(fps, 24.0)),
                     )
                 )
@@ -300,9 +382,40 @@ class _GeminiBackend:
                     # Gemini's legacy OpenAPI responseSchema does not support it;
                     # send JSON Schema through its dedicated field instead.
                     response_json_schema=schema.model_json_schema(),
+                    # Every inference request must have its own budget reservation.
+                    automatic_continuation=False,
+                    max_output_tokens=self.max_output_tokens,
+                    thinking_config=(
+                        self.types.ThinkingConfig(thinking_level=self.thinking_level)
+                        if self.thinking_level else None
+                    ),
                 ),
             )
             self.operation = "response"
+            finish_reasons = {
+                str(getattr(candidate.finish_reason, "value", candidate.finish_reason)).upper()
+                for candidate in (getattr(response, "candidates", None) or [])
+            }
+            if "MAX_TOKENS" in finish_reasons:
+                _, diagnostic = describe_gemini_error(
+                    ValueError("response token limit"), operation="response", model=self.model,
+                )
+                diagnostic.update(code="GEMINI_OUTPUT_LIMIT", finish_reason="MAX_TOKENS")
+                raise StudioAnalysisError(
+                    "Geminiの回答が出力量の上限で途切れたため、解析結果を確定できませんでした。"
+                    "エラー情報をコピーしてお知らせください。",
+                    diagnostic=diagnostic,
+                )
+            if "CONTINUATION" in finish_reasons:
+                _, diagnostic = describe_gemini_error(
+                    ValueError("incomplete response"), operation="response", model=self.model,
+                )
+                diagnostic.update(code="GEMINI_RESPONSE_INCOMPLETE", finish_reason="CONTINUATION")
+                raise StudioAnalysisError(
+                    "Geminiの回答が途中で終了したため、解析結果を確定できませんでした。"
+                    "エラー情報をコピーしてお知らせください。",
+                    diagnostic=diagnostic,
+                )
             if not response.text:
                 raise StudioAnalysisError("AIから解析結果が返りませんでした。候補0件としては扱いません。")
             try:
@@ -314,7 +427,22 @@ class _GeminiBackend:
         except Exception as error:
             # Only allowlisted diagnostic fields are persisted. Provider error
             # messages can contain credentials or request data and stay private.
-            message, diagnostic = describe_gemini_error(error, operation=self.operation, model=self.model)
+            checks = {}
+            if self.operation == "generate" and gemini_http_status(error) == 404:
+                try:
+                    checks = await self._probe_missing_resource(error, uploaded)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # A diagnostic read must not replace the original API failure.
+                    checks = {
+                        "resource_kind": gemini_resource_kind(error, operation="generate"),
+                        "model_check": "failed", "file_check": "failed" if uploaded else "not_applicable",
+                    }
+                self._prepared = False
+            message, diagnostic = describe_gemini_error(
+                error, operation=self.operation, model=self.model, **checks,
+            )
             raise StudioAnalysisError(message, diagnostic=diagnostic) from None
         finally:
             if uploaded is not None and uploaded.name:
@@ -380,6 +508,11 @@ class _Session:
         if self.budget.count >= self.budget.limit:
             self.budget.reserve()  # raises the same actionable error without a model request
         await self.progress(message, fraction)
+        prepare = getattr(self.backend, "prepare", None)
+        if prepare is not None:
+            _check_cancelled(self.cancelled)
+            await prepare()
+            _check_cancelled(self.cancelled)
         video = await video_factory() if video_factory else None
         _check_cancelled(self.cancelled)
         task = asyncio.create_task(

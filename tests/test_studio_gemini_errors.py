@@ -87,8 +87,10 @@ def test_404_recovery_uses_operation_and_does_not_claim_global_model_change_repa
     assert diagnostic["code"] == "GEMINI_FILE_NOT_FOUND"
     assert "送り直し" in message
     message, diagnostic = describe_gemini_error(error, operation="generate", model="gemini-2.5-flash")
-    assert diagnostic["code"] == "GEMINI_MODEL_NOT_FOUND"
-    assert "新しい作業" in message
+    assert diagnostic["code"] == "GEMINI_RESOURCE_NOT_FOUND"
+    assert diagnostic["resource_kind"] == "unknown"
+    assert "特定できていません" in message
+    assert "新しい作業" not in message
 
 
 def test_invalid_key_without_structured_reason_is_not_called_a_network_error():
@@ -115,5 +117,48 @@ def test_unknown_diagnostic_values_cannot_carry_exception_or_model_secrets():
     assert diagnostic["exception_type"] == "Exception"
     assert diagnostic["operation"] == "unknown"
     assert diagnostic["model"] == "unknown"
+    assert SECRET not in message + json.dumps(diagnostic)
+    assert PRIVATE_TEXT not in message + json.dumps(diagnostic)
+
+
+@pytest.mark.parametrize(
+    "provider_message,kind,code",
+    [
+        (f"models/gemini-2.5-flash is not found for API version v1. {SECRET}", "model", "GEMINI_MODEL_NOT_FOUND"),
+        (f"File https://generativelanguage.googleapis.com/v1/files/{SECRET} does not exist.",
+         "file", "GEMINI_FILE_NOT_FOUND"),
+        (f"Requested entity was not found. {SECRET}", "unknown", "GEMINI_RESOURCE_NOT_FOUND"),
+    ],
+)
+def test_404_classifies_only_recognizable_resources(provider_message, kind, code):
+    error = api_error(404, "NOT_FOUND", message=provider_message)
+    message, diagnostic = describe_gemini_error(error, operation="generate", model="gemini-2.5-flash")
+    assert diagnostic["resource_kind"] == kind and diagnostic["code"] == code
+    assert diagnostic["api_version"] == "v1"
+    assert SECRET not in message + json.dumps(diagnostic)
+    assert "新しい作業" not in message
+    if kind == "model":
+        assert "この作業" in message and "再開に使うモデル" in message
+
+
+def test_404_resource_info_is_reduced_to_kind_without_copying_its_private_name():
+    error = errors.ClientError(404, {"error": {
+        "status": "NOT_FOUND", "message": SECRET,
+        "details": [{"@type": "type.googleapis.com/google.rpc.ResourceInfo",
+                     "resourceType": "generativelanguage.googleapis.com/File", "resourceName": "files/" + SECRET}],
+    }})
+    message, diagnostic = describe_gemini_error(error, operation="generate", model="gemini-2.5-flash")
+    assert diagnostic["resource_kind"] == "file"
+    assert SECRET not in message + json.dumps(diagnostic)
+
+
+def test_probe_fields_are_bounded_fixed_values():
+    error = api_error(404, "NOT_FOUND")
+    message, diagnostic = describe_gemini_error(
+        error, operation="generate", model="gemini-2.5-flash", resource_kind=SECRET,
+        model_check=SECRET, file_check=PRIVATE_TEXT,
+    )
+    assert diagnostic["resource_kind"] == "unknown"
+    assert diagnostic["model_check"] == diagnostic["file_check"] == "failed"
     assert SECRET not in message + json.dumps(diagnostic)
     assert PRIVATE_TEXT not in message + json.dumps(diagnostic)

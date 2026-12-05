@@ -71,7 +71,7 @@ def _model_response(payload):
 
 
 @asynccontextmanager
-async def _backend(monkeypatch, handler, http_module="httpx"):
+async def _backend(monkeypatch, handler, http_module="httpx", **backend_options):
     """Keep the production constructor and actual SDK, replace only HTTP I/O."""
     http = importlib.import_module(http_module)
     transport_client = http.AsyncClient(transport=http.MockTransport(handler), trust_env=False)
@@ -82,13 +82,19 @@ async def _backend(monkeypatch, handler, http_module="httpx"):
         return original_client(**kwargs)
 
     monkeypatch.setattr(genai, "Client", create_client)
-    backend = analysis._GeminiBackend("fixture-key-do-not-use", "gemini-2.5-flash")
+    backend = analysis._GeminiBackend("fixture-key-do-not-use", "gemini-2.5-flash", **backend_options)
     try:
         yield backend
     finally:
         await backend.close()
         backend.client.close()
         await transport_client.aclose()
+
+
+def _model_metadata(http):
+    return http.Response(200, json={
+        "name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"],
+    })
 
 
 @pytest.mark.parametrize("http_module", ["httpx", "httpx2"])
@@ -100,6 +106,9 @@ async def test_real_sdk_sends_all_strict_schemas_as_json_schema(monkeypatch, htt
 
     def handle(request):
         requests.append(request)
+        if request.method == "GET":
+            assert request.url.path == "/v1/models/gemini-2.5-flash"
+            return _model_metadata(http)
         assert request.url.path.endswith(":generateContent")
         body = json.loads(request.content)
         config = body["generationConfig"]
@@ -107,6 +116,8 @@ async def test_real_sdk_sends_all_strict_schemas_as_json_schema(monkeypatch, htt
         assert config["responseJsonSchema"] == schema.model_json_schema()
         assert "responseSchema" not in config
         assert "temperature" not in config
+        assert "maxOutputTokens" not in config
+        assert "thinkingConfig" not in config
         assert config["responseJsonSchema"]["additionalProperties"] is False
         return http.Response(200, json=_model_response(payload))
 
@@ -114,7 +125,7 @@ async def test_real_sdk_sends_all_strict_schemas_as_json_schema(monkeypatch, htt
         result = await backend.generate(schema, "動画の内容を確認", None, 1, lambda: reserved.append(1), lambda: False)
         assert result == schema.model_validate(payload)
         assert backend.operation == "response"
-    assert len(requests) == 1
+    assert [request.method for request in requests] == ["GET", "POST"]
     assert reserved == [1]
 
 
@@ -134,6 +145,8 @@ async def test_real_sdk_uploads_japanese_filename_then_processes_and_deletes(mon
     def handle(request):
         requests.append(request)
         path = request.url.path
+        if request.method == "GET" and path == "/v1/models/gemini-2.5-flash":
+            return _model_metadata(http)
         if "/upload/" in path and path.endswith("/files"):
             assert "x-goog-upload-file-name" not in request.headers
             assert request.headers["x-goog-upload-header-content-type"] == "video/mp4"
@@ -158,6 +171,7 @@ async def test_real_sdk_uploads_japanese_filename_then_processes_and_deletes(mon
         # The SDK uses protobuf's accepted snake_case field spelling here.
         assert video_part["fileData"] == {"file_uri": file["uri"], "mime_type": "video/mp4"}
         assert video_part["videoMetadata"]["fps"] == 8
+        assert video_part["mediaProcessing"] == "STATIC"
         return http.Response(200, json=_model_response(_SCHEMA_RESPONSES[0][1]))
 
     async with _backend(monkeypatch, handle, http_module) as backend:
@@ -166,7 +180,7 @@ async def test_real_sdk_uploads_japanese_filename_then_processes_and_deletes(mon
         )
         assert result.window_summary == "動作と結果を確認"
         assert not backend.cleanup_warnings
-    assert [request.method for request in requests] == ["POST", "POST", "GET", "POST", "DELETE"]
+    assert [request.method for request in requests] == ["GET", "POST", "POST", "GET", "POST", "DELETE"]
     assert reserved == [1]
     # The SDK receives an open stream; the application must close it afterwards.
     video.rename(tmp_path / "uploaded.mp4")
@@ -190,6 +204,8 @@ async def test_real_sdk_failed_generation_keeps_validation_and_deletes_upload(mo
     def handle(request):
         requests.append(request)
         path = request.url.path
+        if request.method == "GET" and path == "/v1/models/gemini-2.5-flash":
+            return _model_metadata(httpx)
         if "/upload/" in path and path.endswith("/files"):
             return httpx.Response(200, json={}, headers={
                 "x-goog-upload-url": "https://generativelanguage.googleapis.com/upload-fixture"
@@ -221,6 +237,207 @@ async def test_real_sdk_failed_generation_keeps_validation_and_deletes_upload(mo
             assert caught.value.diagnostic["operation"] == "generate"
             assert "SECRET" not in json.dumps(caught.value.diagnostic)
         assert not backend.cleanup_warnings
-    assert [request.method for request in requests] == ["POST", "POST", "POST", "DELETE"]
+    assert [request.method for request in requests] == ["GET", "POST", "POST", "POST", "DELETE"]
     assert reserved == [1]
     video.rename(tmp_path / "closed.mp4")
+
+
+@pytest.mark.parametrize("failure", ["missing", "unsupported", "timeout"])
+async def test_model_preparation_fails_before_video_work_and_reserving_budget(monkeypatch, tmp_path, failure):
+    import httpx
+
+    from openreel.studio.models import StudioSettings
+
+    requests = []
+    video_work = []
+
+    async def handle(request):
+        requests.append(request)
+        assert request.method == "GET" and request.url.path == "/v1/models/gemini-2.5-flash"
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "missing":
+            return httpx.Response(404, json={"error": {"code": 404, "status": "NOT_FOUND", "message": "private"}})
+        return httpx.Response(200, json={
+            "name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["embedContent"],
+        })
+
+    async def progress(*args):
+        pass
+
+    async def video_factory():
+        video_work.append(True)
+        raise AssertionError("video must not be prepared for an unavailable model")
+
+    monkeypatch.setattr(analysis, "_GEMINI_MODEL_TIMEOUT", 0.01 if failure == "timeout" else 30)
+    async with _backend(monkeypatch, handle) as backend:
+        session = analysis._Session(
+            tmp_path, "metadata-first", StudioSettings(), "fixture", progress, lambda: False,
+            backend_factory=lambda settings, directory: backend,
+        )
+        with pytest.raises(analysis.StudioAnalysisError) as caught:
+            await session.request("scan", analysis._ScanResponse, "fixture", video_factory, 1, "確認中", 0)
+        assert caught.value.diagnostic["operation"] == "model_check"
+        expected = {"missing": "GEMINI_MODEL_NOT_FOUND", "unsupported": "GEMINI_MODEL_UNSUPPORTED",
+                    "timeout": "GEMINI_TIMEOUT"}[failure]
+        assert caught.value.diagnostic["code"] == expected
+        assert session.budget.count == 0
+    assert not video_work and len(requests) == 1
+
+
+async def test_cached_analysis_does_not_recheck_model_or_upload_video(monkeypatch, tmp_path):
+    import httpx
+
+    from openreel.studio.models import StudioSettings
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(404, json={"error": {"status": "NOT_FOUND"}})
+
+    async def progress(*args):
+        pass
+
+    async def video_factory():
+        raise AssertionError("cached result must not prepare a video")
+
+    async with _backend(monkeypatch, handle) as backend:
+        session = analysis._Session(
+            tmp_path, "same-model", StudioSettings(), "fixture", progress, lambda: False,
+            backend_factory=lambda settings, directory: backend,
+        )
+        cache = session.cache_dir / f"scan-{analysis._digest('fixture')[:20]}.json"
+        cache.write_text(json.dumps({"result": _SCHEMA_RESPONSES[0][1]}))
+        response, reused = await session.request(
+            "scan", analysis._ScanResponse, "fixture", video_factory, 1, "確認中", 0,
+        )
+        assert reused and response.window_summary == "動作と結果を確認"
+        assert session.budget.count == 0
+    assert not requests
+
+
+async def test_prepare_is_idempotent_pins_api_and_does_not_override_normal_output_budget(monkeypatch):
+    import httpx
+
+    requests = []
+    reserved = []
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1beta")
+
+    def handle(request):
+        requests.append(request)
+        assert request.url.host == "generativelanguage.googleapis.com"
+        assert request.url.path.startswith("/v1/")
+        if request.method == "GET":
+            return _model_metadata(httpx)
+        config = json.loads(request.content)["generationConfig"]
+        assert config["maxOutputTokens"] == 4096
+        assert config["thinkingConfig"]["thinking_level"] == "LOW"
+        return httpx.Response(200, json=_model_response(_SCHEMA_RESPONSES[0][1]))
+
+    async with _backend(monkeypatch, handle, max_output_tokens=4096, thinking_level="LOW") as backend:
+        await asyncio.gather(backend.prepare(), backend.prepare())
+        await backend.generate(analysis._ScanResponse, "fixture", None, 1, lambda: reserved.append(1), lambda: False)
+        await backend.generate(analysis._ScanResponse, "fixture", None, 1, lambda: reserved.append(1), lambda: False)
+    assert [request.method for request in requests] == ["GET", "POST", "POST"]
+    assert reserved == [1, 1]
+
+
+@pytest.mark.parametrize("probe", ["file_missing", "model_missing", "both_available", "reads_fail", "reads_timeout"])
+async def test_generation_404_checks_metadata_before_cleanup_without_retrying_inference(monkeypatch, tmp_path, probe):
+    import httpx
+
+    video = tmp_path / "動画.mp4"
+    video.write_bytes(b"video-fixture")
+    requests = []
+    reserved = []
+    generated = False
+    file = {"name": "files/fixture", "uri": "https://generativelanguage.googleapis.com/v1/files/fixture",
+            "mimeType": "video/mp4", "state": "ACTIVE"}
+    private = "private-api-key-and-video-info"
+
+    async def handle(request):
+        nonlocal generated
+        requests.append(request)
+        path = request.url.path
+        if generated and request.method == "GET":
+            if probe == "reads_timeout":
+                await asyncio.Event().wait()
+            if probe == "reads_fail":
+                raise httpx.ConnectError(private)
+            missing = (probe == "file_missing" and "/files/" in path) or (
+                probe == "model_missing" and "/models/" in path
+            )
+            if missing:
+                return httpx.Response(404, json={"error": {"code": 404, "status": "NOT_FOUND", "message": private}})
+        if request.method == "GET" and "/models/" in path:
+            return _model_metadata(httpx)
+        if request.method == "GET" and "/files/" in path:
+            return httpx.Response(200, json=file)
+        if "/upload/" in path:
+            return httpx.Response(200, json={}, headers={"x-goog-upload-url": "https://generativelanguage.googleapis.com/upload-fixture"})
+        if path == "/upload-fixture":
+            return httpx.Response(200, json={"file": file}, headers={"x-goog-upload-status": "final"})
+        if request.method == "DELETE":
+            return httpx.Response(200, json={})
+        assert path.endswith(":generateContent")
+        generated = True
+        return httpx.Response(404, json={"error": {
+            "code": 404, "status": "NOT_FOUND", "message": "Requested entity was not found. " + private,
+        }})
+
+    monkeypatch.setattr(analysis, "_GEMINI_PROBE_TIMEOUT", 0.01 if probe == "reads_timeout" else 10)
+    async with _backend(monkeypatch, handle) as backend:
+        with pytest.raises(analysis.StudioAnalysisError) as caught:
+            await backend.generate(
+                analysis._ScanResponse, "fixture", video, 1, lambda: reserved.append(1), lambda: False,
+            )
+        diagnostic = caught.value.diagnostic
+        assert diagnostic["http_status"] == 404 and diagnostic["operation"] == "generate"
+        assert private not in str(caught.value) + json.dumps(diagnostic)
+        expected = {"file_missing": "file", "model_missing": "model"}.get(probe, "unknown")
+        assert diagnostic["resource_kind"] == expected
+        if probe == "both_available":
+            assert diagnostic["model_check"] == diagnostic["file_check"] == "available"
+            assert "特定できていません" in str(caught.value)
+        if probe.startswith("reads_"):
+            assert diagnostic["model_check"] == diagnostic["file_check"] == "failed"
+        assert not backend.cleanup_warnings and backend._prepared is False
+    assert requests[-1].method == "DELETE"
+    assert sum(request.url.path.endswith(":generateContent") for request in requests) == 1
+    assert sum(request.method == "GET" for request in requests) == 3
+    assert reserved == [1]
+
+
+@pytest.mark.parametrize("has_json", [False, True])
+@pytest.mark.parametrize("finish_reason", ["MAX_TOKENS", "CONTINUATION"])
+async def test_incomplete_response_is_never_accepted_or_automatically_continued(monkeypatch, has_json, finish_reason):
+    import httpx
+
+    reserved = []
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if request.method == "GET":
+            return _model_metadata(httpx)
+        assert sum(item.method == "POST" for item in requests) == 1
+        response = _model_response(_SCHEMA_RESPONSES[0][1] if has_json else "")
+        response["candidates"][0]["finishReason"] = finish_reason
+        if finish_reason == "CONTINUATION":
+            response["continuationToken"] = "must-not-follow-without-new-reservation"
+        return httpx.Response(200, json=response)
+
+    async with _backend(monkeypatch, handle, max_output_tokens=4096, thinking_level="LOW") as backend:
+        with pytest.raises(analysis.StudioAnalysisError) as caught:
+            await backend.generate(
+                analysis._ScanResponse, "fixture", None, 1, lambda: reserved.append(1), lambda: False,
+            )
+        expected = "GEMINI_OUTPUT_LIMIT" if finish_reason == "MAX_TOKENS" else "GEMINI_RESPONSE_INCOMPLETE"
+        assert caught.value.diagnostic["code"] == expected
+        assert caught.value.diagnostic["finish_reason"] == finish_reason
+        assert caught.value.diagnostic["operation"] == "response"
+        assert "解析結果を確定できません" in str(caught.value)
+    assert reserved == [1]
+    assert [request.method for request in requests] == ["GET", "POST"]
