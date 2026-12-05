@@ -10,6 +10,8 @@
 
 アプリはこの版と照合値を固定し、取得後の照合・HTTPS・展開構造の検査を維持します。同じ配布元の本物のファイルを使い、動画の送信や別のAI依頼は行いません。0.3.3で行った合成動画確認機能の削除と、実際の準備失敗の記録も引き継ぎます。
 
+変更後の[Windowsソース版](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47527353756)と[Windows配布用EXE](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47527353772)で、実際の取得・導入・起動が通りました。配布用EXEからの手動書き出しと作業復元も通過しています。[公開したv0.3.4](https://github.com/dcftradingcrypt/openreel-jp/releases/tag/v0.3.4)のZIPを実際にダウンロードし、SHA256一覧との一致と、合成動画の確認機能が配布物から削除されていることを確認しました。公開コードは `176b94f6b42d91eb647aaa5ad37c95bdb31fec93` です。
+
 **利用者の本番で報告されたGeminiの404は、引き続き原因未特定です。** FFmpegの503は別の障害です。
 
 ## 0.3.3: 本番の作業から直接再開する操作へ戻す
