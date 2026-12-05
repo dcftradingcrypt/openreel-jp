@@ -22,9 +22,11 @@ Linux / Python 3.12.16で **260件のPythonテストが通過**し、変更コ�
 - Chromium / Playwrightで1440px・390pxの画面を確認。詳細の展開状態保持、実クリップボードのコピー、コピー拒否時の案内、再開後の詳細非表示、横はみ出しなしを確認。
 - 画面から実動画を手動で8秒・1080×1920に書き出す既存の検査も通過。
 
-Windows配布版は [Windows portableの検証](https://github.com/dcftradingcrypt/openreel-jp/actions/workflows/windows-portable.yml) でビルドし、EXEの起動・実FFmpegの準備・実動画の手動書き出し・再起動・全Pythonテストが成功した場合だけReleaseへ公開します。
+Windows Server 2025 / Python 3.12.10 x64でも **260件のPythonテストが通過**しました。配布用EXEを外部Python・FFmpegのないPATHで起動し、アプリからの実FFmpeg準備、日本語名の実動画の手動書き出し・ダウンロード、終了・再起動・作業復元・二重起動を確認しています。[Windows配布版の実行結果](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47516125738)（コード: `501fe1acbfb2e3475aacddc29757a913edf2195c`）。全工程の成功後に [v0.3.1](https://github.com/dcftradingcrypt/openreel-jp/releases/tag/v0.3.1) のZIPとSHA256一覧を公開しました。
 
-**実キーを使うGemini動画分析、日本語や動きの理解の正しさは未実測です。** 今回、利用者の26分06秒の元動画やPCにはアクセスしていません。
+従来のソース版についても、初回セットアップ・再実行・日本語パス・起動時のHTTP応答を [別のWindows検証](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47516125586) で確認しました。
+
+**実キーを使うGemini動画分析、日本語や動きの理解の正しさは未実測です。** 今回、利用者の元動画やPCにはアクセスしていません。
 
 ## 0.3.0: 初回導線、ChatGPT接続、手動編集、Windows配布版
 
