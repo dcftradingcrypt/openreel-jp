@@ -481,7 +481,7 @@ def test_busy_port_uses_another_local_port_without_touching_other_app():
 @pytest.mark.parametrize("wrong", [None, "name", "data", "port", "json"])
 def test_existing_instance_requires_expected_app_and_data_folder(tmp_path, monkeypatch, wrong):
     metadata = {"port": 8765}
-    response = {"name": "OpenReel JP", "data_dir": str(tmp_path)}
+    response = {"name": "OpenReel JP", "data_dir": str(tmp_path), "version": desktop.__version__}
     if wrong == "name":
         response["name"] = "another app"
     elif wrong == "data":

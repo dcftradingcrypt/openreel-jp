@@ -177,7 +177,9 @@ def _output_paths(source: Path, output: Path) -> tuple[Path, Path]:
     if output == Path(source).resolve():
         raise MediaError("元動画と同じ場所には書き出せません。別のファイル名を指定してください。")
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.partial.mp4")
+    # The output stem may already describe several nested analysis stages.
+    # Repeating it here pushed normal Windows data paths beyond MAX_PATH.
+    temporary = output.with_name(f".{uuid.uuid4().hex}.partial.mp4")
     return output, temporary
 
 

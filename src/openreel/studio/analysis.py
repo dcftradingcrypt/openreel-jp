@@ -248,6 +248,7 @@ class _GeminiBackend:
     # room for base64 expansion, the prompt, its JSON Schema and JSON framing.
     _INLINE_VIDEO_MAX_BYTES = 12 * 1024**2
     _INLINE_REQUEST_MAX_BYTES = 20_000_000
+    _MAX_GENERATION_HOPS = 4
 
     def __init__(self, api_key: str, model: str, *, model_recovery: bool = True):
         self.requested_model = model.strip().removeprefix("models/")
@@ -579,8 +580,11 @@ class _GeminiBackend:
                 "counttokens is not supported", "count_tokens is not supported",
                 "counttokens is not implemented", "unsupported method: counttokens",
                 "method counttokens is not supported",
+                "not supported for counttokens", "not supported for count_tokens",
+                "counttokens is unsupported", "count_tokens is unsupported",
+                "does not support counttokens", "does not support count_tokens",
             ))
-            if status in {405, 501} or (status in {400, 404} and explicitly_unsupported):
+            if status in {405, 501} or (status == 400 and explicitly_unsupported):
                 # The analysis planner still bounds every video window. Lack
                 # of this optional endpoint must not prevent real generation.
                 self._supports_count_tokens = False
@@ -670,6 +674,108 @@ class _GeminiBackend:
                         continue
                 raise
 
+    async def _generate_complete_response(
+        self,
+        contents: list[Any],
+        schema: type[ResponseT],
+        reserve: Callable[[], None],
+        cancelled: Cancelled,
+    ) -> tuple[Any, str, str]:
+        config = self.types.GenerateContentConfig(
+            response_mime_type="application/json",
+            # Strict Pydantic schemas contain additionalProperties. Send them
+            # through JSON Schema, not Gemini's legacy OpenAPI responseSchema.
+            response_json_schema=schema.model_json_schema(),
+            # Each continuation is issued here, with its own budget reservation.
+            automatic_continuation=False,
+        )
+        fragments: list[str] = []
+        for hop in range(self._MAX_GENERATION_HOPS):
+            _check_cancelled(cancelled)
+            self.operation = "generate"
+            reserve()
+            response = await self.client.aio.models.generate_content(
+                model=self.model, contents=contents, config=config,
+            )
+            self.operation = "response"
+            self.last_input_metadata["generation_hops"] = hop + 1
+            candidates = getattr(response, "candidates", None) or []
+            reasons = [
+                str(getattr(candidate.finish_reason, "value", candidate.finish_reason)).upper()
+                for candidate in candidates
+            ]
+            finish_reasons = set(reasons)
+            finish_reason = next(iter(finish_reasons)) if len(finish_reasons) == 1 else "UNKNOWN"
+            block_reason = getattr(getattr(response, "prompt_feedback", None), "block_reason", None)
+            block_reason = getattr(block_reason, "value", block_reason)
+            if block_reason and block_reason not in {"BLOCKED_REASON_UNSPECIFIED", "BLOCK_REASON_UNSPECIFIED"}:
+                raise self._result_error(
+                    "Geminiが入力を受け付けなかったため、解析結果を取得できませんでした。",
+                    code="GEMINI_RESPONSE_BLOCKED", response_issue="blocked", block_reason=block_reason,
+                )
+            if "MAX_TOKENS" in finish_reasons:
+                raise self._result_error(
+                    "Geminiの回答が出力量の上限で途切れたため、解析結果を確定できませんでした。"
+                    "途中結果は保存されています。",
+                    code="GEMINI_OUTPUT_LIMIT", response_issue="incomplete", finish_reason="MAX_TOKENS",
+                )
+            unsuccessful_reasons = finish_reasons - {
+                "STOP", "FINISH_REASON_UNSPECIFIED", "NONE", "", "CONTINUATION",
+            }
+            if unsuccessful_reasons:
+                raise self._result_error(
+                    "Geminiの回答が正常に完了していないため、解析結果として採用できませんでした。"
+                    "途中結果は保存されています。",
+                    code="GEMINI_RESPONSE_INCOMPLETE", response_issue="incomplete",
+                    finish_reason=sorted(unsuccessful_reasons)[0],
+                )
+            tokens = [getattr(candidate, "continuation_token", None) for candidate in candidates]
+            needs_continuation = "CONTINUATION" in finish_reasons or any(
+                token and reason != "STOP" for token, reason in zip(tokens, reasons)
+            )
+            fragment = response.text
+            if isinstance(fragment, str):
+                # The SDK merges continuation Content.parts in order and its
+                # text accessor concatenates them without adding separators.
+                # This also excludes thought parts from the structured output.
+                fragments.append(fragment)
+            if needs_continuation:
+                if (
+                    len(candidates) != 1 or reasons[0] not in {"CONTINUATION", "NONE"}
+                    or not isinstance(tokens[0], bytes) or not tokens[0]
+                ):
+                    raise self._result_error(
+                        "Geminiの回答が未完成で、続きの回答を取得するための情報も確認できないため、"
+                        "解析結果を確定できませんでした。"
+                        "途中結果は保存されています。",
+                        code="GEMINI_RESPONSE_INCOMPLETE", response_issue="incomplete", finish_reason=finish_reason,
+                    )
+                if hop + 1 >= self._MAX_GENERATION_HOPS:
+                    raise self._result_error(
+                        f"この区間の回答は{self._MAX_GENERATION_HOPS}回の依頼でも完了しませんでした。"
+                        "未完成の回答は採用せず停止しました。これまで確定した結果は保存されています。",
+                        code="GEMINI_RESPONSE_INCOMPLETE", response_issue="incomplete", finish_reason=finish_reason,
+                    )
+                # Do not infer progress from an opaque token's value. The hop
+                # limit and shared budget bound continuation without interpreting it.
+                # It stays in memory only, never in diagnostics or saved data.
+                config = config.model_copy(update={"continuation_token": tokens[0]})
+                continue
+            if hop > 0 and finish_reasons != {"STOP"}:
+                raise self._result_error(
+                    "Geminiの続きの回答が完了したことを確認できませんでした。"
+                    "未完成の回答は採用せず停止しました。途中結果は保存されています。",
+                    code="GEMINI_RESPONSE_INCOMPLETE", response_issue="incomplete", finish_reason=finish_reason,
+                )
+            text = "".join(fragments)
+            if not text or not text.strip():
+                raise self._result_error(
+                    "AIから解析結果が返りませんでした。候補0件としては扱いません。",
+                    code="GEMINI_RESPONSE_EMPTY", response_issue="empty", finish_reason=finish_reason,
+                )
+            return response, text, finish_reason
+        raise AssertionError("generation hop limit must stop incomplete responses")
+
     async def _generate_once(
         self,
         schema: type[ResponseT],
@@ -723,26 +829,49 @@ class _GeminiBackend:
                             code="GEMINI_FILE_REFERENCE_MISSING", uploaded=uploaded,
                         )
                     deadline = time.monotonic() + 600
-                    while str(getattr(uploaded.state, "value", uploaded.state)).upper() == "PROCESSING":
+
+                    def processing_timeout() -> StudioAnalysisError:
+                        return self._result_error(
+                            "動画の受信処理が時間内に完了しませんでした。途中結果は保存されています。",
+                            code="GEMINI_FILE_PROCESSING_TIMEOUT", retryable=True, uploaded=uploaded,
+                        )
+
+                    while True:
                         _check_cancelled(cancelled)
-                        if time.monotonic() >= deadline:
+                        raw_state = getattr(uploaded, "state", None)
+                        raw_state = getattr(raw_state, "value", raw_state)
+                        state = "STATE_UNSPECIFIED" if raw_state is None else str(raw_state).upper()
+                        if state == "ACTIVE":
+                            break
+                        if state == "FAILED":
                             raise self._result_error(
-                                "動画の受信処理が時間内に完了しませんでした。途中結果は保存されています。",
-                                code="GEMINI_FILE_PROCESSING_TIMEOUT", retryable=True, uploaded=uploaded,
+                                "Geminiが送信済み動画の読み込みに失敗しました。元動画と途中結果は保存されています。",
+                                code="GEMINI_FILE_PROCESSING_FAILED", uploaded=uploaded,
                             )
-                        await asyncio.sleep(2)
-                        uploaded = await self.client.aio.files.get(name=uploaded_name)
-                    state = str(getattr(uploaded.state, "value", uploaded.state)).upper()
-                    if state == "FAILED":
-                        raise self._result_error(
-                            "Geminiが送信済み動画の読み込みに失敗しました。元動画と途中結果は保存されています。",
-                            code="GEMINI_FILE_PROCESSING_FAILED", uploaded=uploaded,
-                        )
-                    if state != "ACTIVE":
-                        raise self._result_error(
-                            "Geminiに送った動画が解析可能な状態になっていません。元動画と途中結果は保存されています。",
-                            code="GEMINI_FILE_STATE_INVALID", uploaded=uploaded,
-                        )
+                        if state not in {"PROCESSING", "STATE_UNSPECIFIED"}:
+                            raise self._result_error(
+                                "Geminiに送った動画が解析可能な状態になっていません。元動画と途中結果は保存されています。",
+                                code="GEMINI_FILE_STATE_INVALID", uploaded=uploaded,
+                            )
+                        # The API can omit state before processing starts. It
+                        # is still pending, not a failed upload. Keep the name
+                        # from the upload response even if a later GET omits it.
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise processing_timeout()
+                        await asyncio.sleep(min(2, remaining))
+                        _check_cancelled(cancelled)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise processing_timeout()
+                        try:
+                            uploaded = await asyncio.wait_for(
+                                self.client.aio.files.get(name=uploaded_name), timeout=remaining,
+                            )
+                        except TimeoutError:
+                            if time.monotonic() >= deadline:
+                                raise processing_timeout() from None
+                            raise
                     if not uploaded.uri:
                         raise self._result_error(
                             "Geminiから動画の参照先が返らず、解析を開始できませんでした。",
@@ -760,64 +889,9 @@ class _GeminiBackend:
             await self._preflight_input(
                 contents, schema, has_video=video is not None, uploaded=uploaded, cancelled=cancelled,
             )
-            _check_cancelled(cancelled)
-            self.operation = "generate"
-            reserve()
-            response = await self.client.aio.models.generate_content(
-                model=self.model,
-                contents=contents,
-                config=self.types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    # Our strict Pydantic schemas contain additionalProperties.
-                    # Gemini's legacy OpenAPI responseSchema does not support it;
-                    # send JSON Schema through its dedicated field instead.
-                    response_json_schema=schema.model_json_schema(),
-                    # Every inference request must have its own budget reservation.
-                    automatic_continuation=False,
-                ),
+            response, text, finish_reason = await self._generate_complete_response(
+                contents, schema, reserve, cancelled,
             )
-            self.operation = "response"
-            finish_reasons = {
-                str(getattr(candidate.finish_reason, "value", candidate.finish_reason)).upper()
-                for candidate in (getattr(response, "candidates", None) or [])
-            }
-            if "MAX_TOKENS" in finish_reasons:
-                raise self._result_error(
-                    "Geminiの回答が出力量の上限で途切れたため、解析結果を確定できませんでした。"
-                    "途中結果は保存されています。",
-                    code="GEMINI_OUTPUT_LIMIT", response_issue="incomplete", finish_reason="MAX_TOKENS",
-                )
-            if "CONTINUATION" in finish_reasons:
-                raise self._result_error(
-                    "Geminiの回答が途中で終了したため、解析結果を確定できませんでした。"
-                    "途中結果は保存されています。",
-                    code="GEMINI_RESPONSE_INCOMPLETE", response_issue="incomplete", finish_reason="CONTINUATION",
-                )
-            finish_reason = next(iter(finish_reasons)) if len(finish_reasons) == 1 else "UNKNOWN"
-            block_reason = getattr(getattr(response, "prompt_feedback", None), "block_reason", None)
-            block_reason = getattr(block_reason, "value", block_reason)
-            if block_reason and block_reason != "BLOCKED_REASON_UNSPECIFIED":
-                raise self._result_error(
-                    "Geminiが入力を受け付けなかったため、解析結果を取得できませんでした。",
-                    code="GEMINI_RESPONSE_BLOCKED", response_issue="blocked", block_reason=block_reason,
-                )
-            unsuccessful_reasons = finish_reasons - {"STOP", "FINISH_REASON_UNSPECIFIED", "NONE", ""}
-            if unsuccessful_reasons:
-                # A safety rejection or another aborted candidate can still
-                # contain parseable JSON. Its finish state takes precedence.
-                # Retain compatibility with older responses omitting the field.
-                raise self._result_error(
-                    "Geminiの回答が正常に完了していないため、解析結果として採用できませんでした。"
-                    "途中結果は保存されています。",
-                    code="GEMINI_RESPONSE_INCOMPLETE", response_issue="incomplete",
-                    finish_reason=sorted(unsuccessful_reasons)[0],
-                )
-            text = response.text
-            if not text or not text.strip():
-                raise self._result_error(
-                    "AIから解析結果が返りませんでした。候補0件としては扱いません。",
-                    code="GEMINI_RESPONSE_EMPTY", response_issue="empty", finish_reason=finish_reason,
-                )
             try:
                 value = schema.model_validate_json(text)
             except (ValidationError, ValueError) as error:
@@ -952,20 +1026,26 @@ class _Session:
     ) -> tuple[ResponseT, bool]:
         _check_cancelled(self.cancelled)
         self.last_input_metadata = {}
-        cache_path = self.cache_dir / f"{stage}-{_digest(prompt)[:20]}.json"
-        if cache_path.exists():
+        # Stage IDs grow as long clips are split and reviewed. Keep them in
+        # the identity, rather than in Windows filenames with a 260-char limit.
+        cache_path = self.cache_dir / f"r-{_digest({'stage': stage, 'prompt': prompt})[:32]}.json"
+        legacy_cache = self.cache_dir / f"{stage}-{_digest(prompt)[:20]}.json"
+        for saved_path in (cache_path, legacy_cache):
             try:
-                payload = json.loads(cache_path.read_text(encoding="utf-8"))
+                payload = json.loads(saved_path.read_text(encoding="utf-8"))
                 value = schema.model_validate(payload["result"])
-                self._record_input(payload.get("input_metadata", {}), cached=True)
-                await self.progress(self._progress_text(
-                    f"{message}（保存済みの結果を再利用）",
-                    self.last_input_metadata.get("effective_model", self.settings.model),
-                ), fraction)
-                return value, True
             except (OSError, ValueError, KeyError, TypeError):
-                # A corrupt cache must not be treated as successful analysis.
-                cache_path.unlink(missing_ok=True)
+                # Missing, invalid or overlong legacy paths are not successful
+                # analysis. Preserve old files; fresh output uses the short name.
+                continue
+            self._record_input(payload.get("input_metadata", {}), cached=True)
+            # A progress/store failure must not be mistaken for a corrupt
+            # response or delete a valid result the user can resume later.
+            await self.progress(self._progress_text(
+                f"{message}（保存済みの結果を再利用）",
+                self.last_input_metadata.get("effective_model", self.settings.model),
+            ), fraction)
+            return value, True
         if self.budget.count >= self.budget.limit:
             self.budget.reserve()  # raises the same actionable error without a model request
         await self.progress(self._progress_text(message), fraction)
@@ -1299,6 +1379,14 @@ def _checked_review(response: _ReviewResponse, issues: list[str] | None = None) 
     return response.model_copy(update={"status": status, "warnings": list(dict.fromkeys(warnings))})
 
 
+def _legacy_marker_exists(path: Path) -> bool:
+    """A pre-upgrade marker may exceed the current Windows path limit."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 async def _review_video(
     session: _Session,
     video: Path,
@@ -1314,8 +1402,11 @@ async def _review_video(
 
     info = await probe(video)
     fps = min(info.fps, settings.detail_fps)
-    split_marker = session.cache_dir / f"{stage}-use-windows-v1.json"
-    if info.duration <= video_window_seconds(fps) and not split_marker.exists():
+    marker_name = _digest({"stage": stage, "purpose": "use-windows-v1"})[:32]
+    split_marker = session.cache_dir / f"m-{marker_name}.json"
+    legacy_split_marker = session.cache_dir / f"{stage}-use-windows-v1.json"
+    use_windows = split_marker.is_file() or _legacy_marker_exists(legacy_split_marker)
+    if info.duration <= video_window_seconds(fps) and not use_windows:
         async def use_video() -> Path:
             return video
 
@@ -1327,6 +1418,7 @@ async def _review_video(
             return _checked_review(response), dict(session.last_input_metadata)
         except StudioInputTooLarge:
             _atomic_json(split_marker, {"split": True})
+            use_windows = True
 
     parts = await request_video_windows(
         session, source=video, context=Span(start=0, end=info.duration), fps=fps,
@@ -1334,7 +1426,7 @@ async def _review_video(
         prompt=lambda window: review_window_prompt(
             settings, candidate, info.duration, window.start, window.end, _review_timeline(candidate),
         ),
-        message=message, fraction=fraction, overlap=10.0, force_split=split_marker.exists(),
+        message=message, fraction=fraction, overlap=10.0, force_split=use_windows,
     )
     observations = []
     inputs = []
@@ -1431,7 +1523,8 @@ async def _detail_in_windows(
     candidate = gate_candidate(detail, context, source_duration, settings, candidate_id)
     duration = sum(segment.end - segment.start for segment in candidate.segments)
     if candidate.segments and settings.min_seconds <= duration <= settings.max_seconds:
-        montage = session.cache_dir / f"detail-{candidate_id}-montage-v1.mp4"
+        montage_name = _digest({"candidate": candidate_id, "purpose": "montage-v1"})[:32]
+        montage = session.cache_dir / f"v-{montage_name}.mp4"
         await session.progress("選んだ場面を実際につなぎ、前提と結果が残るか確認しています", fraction)
         await make_analysis_montage(source, montage, candidate, settings)
         review, _ = await _review_video(
@@ -1540,9 +1633,13 @@ async def analyze_video(
                 end=min(info.duration, max(event["end"] for event in seeds) + padding),
             )
             candidate_id = _candidate_id(source_hash, proposal.event_ids)
-            output = session.cache_dir / f"detail-{candidate_id}.mp4"
+            video_name = _digest({"candidate": candidate_id, "purpose": "detail"})[:32]
+            output = session.cache_dir / f"v-{video_name}.mp4"
             fps = min(info.fps, settings.detail_fps)
-            split_marker = session.cache_dir / f"detail-{candidate_id}-use-windows-v1.json"
+            marker_name = _digest({"candidate": candidate_id, "purpose": "detail-use-windows-v1"})[:32]
+            split_marker = session.cache_dir / f"m-{marker_name}.json"
+            legacy_split_marker = session.cache_dir / f"detail-{candidate_id}-use-windows-v1.json"
+            use_windows = split_marker.is_file() or _legacy_marker_exists(legacy_split_marker)
             message = f"準備・動作・結果を詳しく確認しています {index + 1}/{len(proposals)}候補"
             fraction = 0.57 + 0.38 * index / max(1, len(proposals))
 
@@ -1550,7 +1647,7 @@ async def analyze_video(
                 return await make_analysis_clip(source, path, w.start, w.end, fps)
 
             # Convert proposal references to LOCAL time for the detail model as well.
-            if context.end - context.start <= video_window_seconds(fps) and not split_marker.exists():
+            if context.end - context.start <= video_window_seconds(fps) and not use_windows:
                 try:
                     detail, _ = await session.request(
                         "detail-" + candidate_id, _DetailResponse,
@@ -1565,9 +1662,10 @@ async def analyze_video(
                     continue
                 except StudioInputTooLarge:
                     _atomic_json(split_marker, {"split": True})
+                    use_windows = True
             candidate, notes = await _detail_in_windows(
                 session, source, context, info.duration, fps, settings, synthesis.theme,
-                proposal, seeds, candidate_id, message, fraction, force_split=split_marker.exists(),
+                proposal, seeds, candidate_id, message, fraction, force_split=use_windows,
             )
             candidates.append(candidate)
             warnings.extend(notes)

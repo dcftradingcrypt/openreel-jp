@@ -491,7 +491,7 @@ async def test_split_observations_resume_without_resending_completed_batches(mak
     assert calls == [3, 3, 0, 0] and len(reserved) == 4
     assert backend.last_input_metadata["frame_count"] == 6
     assert backend.last_input_metadata["batches"] == 2
-    assert len(list(backend.work_dir.rglob("batch-*.json"))) == 2
+    assert len(list(backend.work_dir.glob("b-*.json"))) == 2
     assert not list(backend.work_dir.glob("frames-*"))
 
 

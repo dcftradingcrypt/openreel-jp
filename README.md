@@ -8,7 +8,7 @@
 
 ## Windows で始める — Python の準備は不要です
 
-1. **[最新版のダウンロード](https://github.com/dcftradingcrypt/openreel-jp/releases/latest)** を開き、Assets から **`OpenReelJP-0.3.6-Windows-x64.zip`** を保存します。対象は **Windows 10 / 11 の64ビット版** です。`Source code` は開発者向けなので、通常はこちらの Windows ZIP を選びます。
+1. **[最新版のダウンロード](https://github.com/dcftradingcrypt/openreel-jp/releases/latest)** を開き、Assets から **`OpenReelJP-0.3.7-Windows-x64.zip`** を保存します。対象は **Windows 10 / 11 の64ビット版** です。`Source code` は開発者向けなので、通常はこちらの Windows ZIP を選びます。
 2. ZIP を右クリックして **「すべて展開」** し、展開先の **`OpenReelJP.exe`** を開きます。周りのファイルも必要なので、EXE だけを別の場所へ移さず、フォルダ一式を残します。
 3. ブラウザに日本語画面が開きます。初回に準備の案内が出たら **「動画処理の準備」** を押します。動画処理ツール FFmpeg / ffprobe を配布元から取得します。
 4. **ChatGPT / Gemini / 自分で区間を選ぶ** のどれかを選びます。まず書き出しを試すなら、ログイン不要の **「自分で区間を選ぶ」** で始められます。
@@ -20,7 +20,7 @@ YouTube の取得に必要な Deno と yt-dlp の補助スクリプトは Window
 
 **詳しい最初の1本の手順 → [GETTING_STARTED_JA.md](GETTING_STARTED_JA.md)**
 
-**0.3.6 では、Geminiの404から実際の分析を再送する復旧処理と、長い動画を入力上限に合わせて分ける処理を追加しました。** 小さい分析動画は本体を直接送り、大きい動画の参照が失われた場合は一度だけ送り直します。モデルが利用できない場合は、画面の設定に従って対応する別モデルへ一度だけ切り替えます。元動画・保存済みの回答・累積のAI依頼回数を引き継ぎます。[更新・復旧手順](GETTING_STARTED_JA.md#以前のwindows配布版から更新する) / [対応内容と確認できた範囲](VALIDATION.md)
+**0.3.7 では、Windowsで途中データの保存先が長くなりすぎる不具合と、新版を開いても旧版の画面へ戻る不具合を修正しました。** Geminiの動画処理待ちと分割回答の受け取りも修正しています。元動画・保存済みの回答・累積のAI依頼回数を引き継ぎます。報告された動画での解決確認は未完了です。[更新・復旧手順](GETTING_STARTED_JA.md#以前のwindows配布版から更新する) / [対応内容と確認できた範囲](VALIDATION.md)
 
 ## 3つの使い方
 

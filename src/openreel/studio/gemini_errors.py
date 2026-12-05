@@ -197,6 +197,8 @@ def gemini_result_diagnostic(
     if uploaded is not None:
         state = getattr(uploaded, "state", None)
         state = getattr(state, "value", state)
+        if state is None:
+            state = "STATE_UNSPECIFIED"
         diagnostic["file_state"] = state if isinstance(state, str) and state in _FILE_STATES else "UNKNOWN"
         error = getattr(uploaded, "error", None)
         file_code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)

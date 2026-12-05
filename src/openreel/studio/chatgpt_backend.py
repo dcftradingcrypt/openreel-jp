@@ -369,18 +369,26 @@ class ChatGPTBackend:
         cache_path: Path,
         reserve: Callable[[], None],
         cancelled: Callable[[], bool],
+        *,
+        legacy_cache_path: Path | None = None,
     ) -> _BatchObservations:
         _check_cancelled(cancelled)
         result = None
         times = [frame.time for frame in frames]
-        if cache_path.exists():
+        cache_paths = [cache_path]
+        if legacy_cache_path is not None and legacy_cache_path != cache_path:
+            cache_paths.append(legacy_cache_path)
+        for saved_path in cache_paths:
             try:
-                result = _BatchObservations.model_validate_json(cache_path.read_text(encoding="utf-8"))
-                if any(not _is_sample_time(item.time, times) for item in result.observations):
+                saved = _BatchObservations.model_validate_json(saved_path.read_text(encoding="utf-8"))
+                if any(not _is_sample_time(item.time, times) for item in saved.observations):
                     raise ValueError("cached observations do not match the supplied frames")
             except (OSError, ValueError):
-                cache_path.unlink(missing_ok=True)
-                result = None
+                # Old cache paths may be inaccessible on Windows. Keep every
+                # existing file, and only reuse a fully validated observation.
+                continue
+            result = saved
+            break
         if result is None:
             observation_prompt = (
                 f"これは{sequence.duration:.6f}秒の確認区間を、同じ密度を保って分割した画像列です。\n"
@@ -448,17 +456,18 @@ class ChatGPTBackend:
                             "batches": [[batch[0].index, batch[-1].index] for batch in batches],
                         }
                     )
-                    batch_dir = self.work_dir / "frame-responses" / identity
-                    batch_dir.mkdir(parents=True, exist_ok=True)
+                    legacy_batch_dir = self.work_dir / "frame-responses" / identity
                     observations = []
                     for index, batch in enumerate(batches):
+                        batch_name = _digest({"identity": identity, "batch": index})[:32]
                         record = await self._observe_batch(
                             sequence,
                             batch,
                             prompt,
-                            batch_dir / f"batch-{index:05d}.json",
+                            self.work_dir / f"b-{batch_name}.json",
                             reserve,
                             cancelled,
+                            legacy_cache_path=legacy_batch_dir / f"batch-{index:05d}.json",
                         )
                         observations.append(
                             {

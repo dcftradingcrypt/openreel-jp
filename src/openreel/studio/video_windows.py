@@ -48,9 +48,9 @@ def bounded_video_windows(context: Span, fps: float, overlap: float = 20.0) -> l
     return windows
 
 
-def _key(value: Any) -> str:
+def _key(value: Any, *, length: int = 20) -> str:
     data = json.dumps(value, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:20]
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:length]
 
 
 def _write_partition(path: Path, windows: list[Span]) -> None:
@@ -97,8 +97,10 @@ async def request_video_windows(
     from .media import make_analysis_clip
 
     plan_key = _key({"context": context.model_dump(), "fps": fps, "version": WINDOW_PLAN_VERSION})
-    plan_path = session.cache_dir / f"{stage}-windows-{plan_key}.json"
-    saved_windows = _read_partition(plan_path, context, fps)
+    plan_name = _key({"stage": stage, "plan": plan_key}, length=32)
+    plan_path = session.cache_dir / f"p-{plan_name}.json"
+    legacy_plan_path = session.cache_dir / f"{stage}-windows-{plan_key}.json"
+    saved_windows = _read_partition(plan_path, context, fps) or _read_partition(legacy_plan_path, context, fps)
     windows = saved_windows or bounded_video_windows(context, fps, overlap)
     if not saved_windows and force_split and len(windows) == 1:
         if context.end - context.start <= max(1.0, 2 / fps):
@@ -117,8 +119,11 @@ async def request_video_windows(
             raise asyncio.CancelledError("解析を停止しました。保存済みの区間から再開できます。")
         window = windows[index]
         single = len(windows) == 1 and window == context
+        # Keep the logical stage stable for legacy response-cache reads, while
+        # avoiding long Windows filenames for newly generated video files.
         part_stage = stage if single and preserve_single_stage else f"{stage}-window-{_key(window.model_dump())}"
-        output = session.cache_dir / f"{part_stage}.mp4"
+        video_name = _key({"stage": part_stage, "window": window.model_dump()}, length=32)
+        output = session.cache_dir / f"v-{video_name}.mp4"
 
         async def make_video(w: Span = window, path: Path = output) -> Path:
             return await make_analysis_clip(source, path, w.start, w.end, fps)

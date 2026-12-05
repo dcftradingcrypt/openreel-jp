@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -15,8 +16,29 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+from openreel.studio import __version__
 from openreel.studio.runtime import default_data_dir
 from openreel.studio.store import atomic_json
+
+
+class ExistingVersionMismatchError(RuntimeError):
+    """The selected executable must not silently reuse a different version."""
+
+    def __init__(self, version: object, url: str):
+        running = version if isinstance(version, str) and re.fullmatch(r"[0-9A-Za-z.+_-]{1,80}", version) else "不明"
+        reason = (
+            "起動中のOpenReel JPの版を確認できません。" if running == "不明"
+            else "別の版のOpenReel JPが起動しています。"
+        )
+        super().__init__(
+            f"{reason}\n"
+            f"開こうとした版：{__version__}\n現在動いている版：{running}\n\n"
+            "開こうとした版は、まだ起動していません。\n"
+            "ブラウザで次のURLを開いてください（起動中の版の終了操作用です）。\n"
+            f"{url}\n\n"
+            "その画面の「アプリを終了」を押し、終了後に使いたい実行ファイルを開き直してください。\n"
+            "ブラウザのタブを閉じるだけでは、アプリは終了しません。"
+        )
 
 
 class InstanceLock:
@@ -70,7 +92,12 @@ def existing_url(root: Path) -> str | None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(url + "/api/system", timeout=1) as response:
             state = json.loads(response.read(128 * 1024))
-        if state.get("name") == "OpenReel JP" and Path(state.get("data_dir", "")).resolve() == root.resolve():
+        if (
+            isinstance(state, dict) and state.get("name") == "OpenReel JP"
+            and Path(state.get("data_dir", "")).resolve() == root.resolve()
+        ):
+            if state.get("version") != __version__:
+                raise ExistingVersionMismatchError(state.get("version"), url)
             return url
     except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
         pass
@@ -200,6 +227,17 @@ def main() -> None:
         parser.error("ポート番号は1024〜65535で指定してください。")
     try:
         run_desktop(args.data_dir or default_data_dir(), port=args.port, no_browser=args.no_browser)
+    except ExistingVersionMismatchError as error:
+        # A version switch is unrelated to storage permissions. Do not disguise
+        # the running old server as the executable the user just opened, or
+        # terminate its active jobs and in-memory credentials automatically.
+        if os.name == "nt":
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, str(error), "OpenReel JP — 版の切り替え", 0x30)
+        else:
+            print(str(error), file=sys.stderr)
+        raise SystemExit(1) from None
     except Exception as error:
         message = f"OpenReel JPを起動できませんでした。\n{error}\n保存先の空き容量と書き込み権限を確認してください。"
         if os.name == "nt":
