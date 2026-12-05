@@ -20,6 +20,7 @@ class StudioModel(BaseModel):
 class StudioSettings(StudioModel):
     provider: Literal["gemini", "chatgpt", "manual"] = "gemini"
     mode: Literal["visual", "speech", "mixed"] = "visual"
+    structure: Literal["whole", "intro_conclusion", "highlights"] = "whole"
     instructions: str = Field(default="", max_length=12000)
     model: str = Field(default=DEFAULT_GEMINI_MODEL, min_length=1, max_length=200)
     gemini_model_recovery: bool = True

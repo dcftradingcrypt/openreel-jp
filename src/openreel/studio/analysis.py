@@ -1413,7 +1413,15 @@ def gate_candidate(
             continue
         evidence.append(Evidence(time=absolute_time, description=item.description, phase=item.phase))
     phases = {phase: [item.time for item in evidence if item.phase == phase] for phase in ("setup", "action", "result")}
-    if not all(phases.values()):
+    intro_only = settings.structure == "intro_conclusion"
+    if intro_only:
+        if len(segments) != 2 or not any(
+            segments[0].start <= opening < segments[0].end
+            and segments[1].start <= ending < segments[1].end
+            for opening in phases["setup"] for ending in phases["result"]
+        ):
+            warnings.append("導入と最終結論の2区間に、それぞれの根拠が必要です。")
+    elif not all(phases.values()):
         warnings.append("準備・主な動作・結果の3つすべてを確かめる根拠が揃っていません。")
     elif not any(
         setup <= action <= result and setup < result
@@ -1422,7 +1430,8 @@ def gate_candidate(
         for result in phases["result"]
     ):
         warnings.append("準備→動作→結果の時間順を確かめられません。")
-    if not detail.complete or not all((detail.setup.strip(), detail.action.strip(), detail.result.strip())):
+    required_text = (detail.setup, detail.result) if intro_only else (detail.setup, detail.action, detail.result)
+    if not detail.complete or not all(text.strip() for text in required_text):
         warnings.append("この短編だけで意味が通じる前提と結果を確認できていません。")
     if not detail.starts_before_action:
         warnings.append("動作が始まる前の準備が足りない可能性があります。")
@@ -1539,6 +1548,38 @@ def _proposal_in_window(proposal: _Proposal, seeds: list[dict], window: Span) ->
     return data
 
 
+def _detail_times_valid(detail: _DetailResponse, duration: float) -> bool:
+    previous = 0.0
+    for span in detail.segments:
+        if not previous <= span.start < span.end <= duration:
+            return False
+        previous = span.end
+    return all(
+        0 <= item.time < duration
+        and any(span.start <= item.time < span.end for span in detail.segments)
+        for item in detail.evidence
+    )
+
+
+async def _repair_detail_times(
+    session: _Session, detail: _DetailResponse, *, stage: str, prompt: str,
+    duration: float, video_factory: Callable[[], Awaitable[Path]] | None,
+    fps: float, fraction: float,
+) -> _DetailResponse:
+    if _detail_times_valid(detail, duration):
+        return detail
+    corrected, _ = await session.request(
+        stage + "-time-repair-v2", _DetailResponse,
+        prompt + (
+            f"\n前回の回答に範囲外・逆順・不一致の時刻がありました。"
+            f"指定された時刻基準の0〜{duration:.9f}秒を再確認し、"
+            "映像または観察記録から確認できる範囲だけを返してください。"
+            "時刻の推測、数字だけの切り詰め、見えていない根拠の補完は禁止です。"
+        ), video_factory, fps, "切り出し時刻と根拠を再確認しています", fraction,
+    )
+    return corrected if _detail_times_valid(corrected, duration) else detail
+
+
 def _detail_record(
     detail: _DetailResponse, window: Span, context: Span,
 ) -> tuple[dict, list[str]]:
@@ -1611,6 +1652,7 @@ async def _review_video(
     stage: str,
     message: str,
     fraction: float,
+    full_summary: str = "",
 ) -> tuple[_ReviewResponse, dict]:
     """Review the actual montage, including every seam, within input bounds."""
     from .media import probe
@@ -1627,7 +1669,9 @@ async def _review_video(
 
         try:
             response, _ = await session.request(
-                stage, _ReviewResponse, review_prompt(settings, candidate, info.duration),
+                stage, _ReviewResponse, review_prompt(settings, candidate, info.duration)
+                + ("\n元動画全体の要約（参考資料）: " + json.dumps(full_summary, ensure_ascii=False)
+                   if full_summary else ""),
                 use_video, fps, message, fraction,
             )
             return _checked_review(response), dict(session.last_input_metadata)
@@ -1671,14 +1715,22 @@ async def _review_video(
         issues.append("実際につないだ動画の末尾で結果と必要な余韻を確認できません。")
     phases = {phase: [item["time"] for item in all_evidence if item["phase"] == phase]
               for phase in ("setup", "action", "result")}
-    if not all(phases.values()) or not any(
-        setup <= action <= result and setup < result
-        for setup in phases["setup"] for action in phases["action"] for result in phases["result"]
-    ):
-        issues.append("実際につないだ動画で、準備→動作→結果の根拠と時間順が揃っていません。")
+    if settings.structure == "intro_conclusion":
+        ordered_evidence = any(
+            setup < result for setup in phases["setup"] for result in phases["result"]
+        )
+    else:
+        ordered_evidence = any(
+            setup <= action <= result and setup < result
+            for setup in phases["setup"] for action in phases["action"] for result in phases["result"]
+        )
+    if not ordered_evidence:
+        issues.append("実際につないだ動画で、指定構成の根拠と時間順が揃っていません。")
     response, _ = await session.request(
         f"{stage}-merge-v1", _ReviewResponse,
-        review_merge_prompt(settings, candidate, info.duration, observations),
+        review_merge_prompt(settings, candidate, info.duration, observations)
+        + ("\n元動画全体の要約（参考資料）: " + json.dumps(full_summary, ensure_ascii=False)
+           if full_summary else ""),
         None, fps, "確認した映像全体のつながりを整理しています", fraction,
     )
     metadata = {"input_type": "windowed_video", "duration": info.duration, "fps": fps,
@@ -1701,33 +1753,92 @@ async def _detail_in_windows(
     fraction: float,
     *,
     force_split: bool = False,
+    full_summary: str = "",
 ) -> tuple[Candidate, list[str]]:
     from .media import make_analysis_montage
 
-    parts = await request_video_windows(
-        session, source=source, context=context, fps=fps,
-        stage=f"detail-{candidate_id}-observe-v1", schema=_DetailResponse,
-        prompt=lambda window: detail_window_prompt(
-            settings, window.end - window.start, theme, _proposal_in_window(proposal, seeds, window),
-        ),
-        message=message, fraction=fraction, force_split=force_split,
-    )
+    # Review the neighborhoods of the selected scenes, not the entire gap
+    # between a question at the beginning and its answer near the end.
+    padding = max(5.0, min(20.0, settings.max_seconds * 0.25))
+    neighborhoods: list[Span] = []
+    for event in sorted(seeds, key=lambda item: item["start"]):
+        start = max(context.start, event["start"] - padding)
+        end = min(context.end, event["end"] + padding)
+        if neighborhoods and start <= neighborhoods[-1].end:
+            neighborhoods[-1] = Span(start=neighborhoods[-1].start, end=max(end, neighborhoods[-1].end))
+        else:
+            neighborhoods.append(Span(start=start, end=end))
+    parts = []
+    for number, neighborhood in enumerate(neighborhoods):
+        parts.extend(await request_video_windows(
+            session, source=source, context=neighborhood, fps=fps,
+            stage=f"detail-{candidate_id}-observe-v2-{number}", schema=_DetailResponse,
+            prompt=lambda window: detail_window_prompt(
+                settings, window.end - window.start, theme,
+                {**_proposal_in_window(proposal, seeds, window), "whole_video_summary": full_summary},
+            ),
+            message=message, fraction=fraction, force_split=force_split and len(neighborhoods) == 1,
+        ))
     records = []
     issues = []
     notes = []
     for part, window, _, metadata in parts:
+        if not _detail_times_valid(part, window.end - window.start):
+            from .media import make_analysis_clip
+
+            repair_stage = f"detail-{candidate_id}-repair-{_digest(window.model_dump())[:20]}"
+            repair_path = session.cache_dir / f"v-{_digest(repair_stage)[:32]}.mp4"
+
+            async def repair_video(w: Span = window, path: Path = repair_path) -> Path:
+                return await make_analysis_clip(source, path, w.start, w.end, fps)
+
+            previous_part = part
+            part = await _repair_detail_times(
+                session, part, stage=repair_stage,
+                prompt=detail_window_prompt(
+                    settings, window.end - window.start, theme,
+                    {**_proposal_in_window(proposal, seeds, window), "whole_video_summary": full_summary},
+                ),
+                duration=window.end - window.start, video_factory=repair_video, fps=fps, fraction=fraction,
+            )
+            if part is not previous_part:
+                metadata = dict(session.last_input_metadata)
         record, record_issues = _detail_record(part, window, context)
         records.append(record)
         issues.extend(record_issues)
         note = _image_input_note(metadata, settings.detail_fps)
         if note:
             notes.append(f"候補「{proposal.title}」の再確認 {window.start:g}〜{window.end:g}秒: " + note)
+    merge_prompt = detail_merge_prompt(
+        settings, context.end - context.start, theme,
+        {**proposal.model_dump(exclude={"event_ids"}), "whole_video_summary": full_summary}, records,
+    )
     detail, _ = await session.request(
-        f"detail-{candidate_id}-merge-v1", _DetailResponse,
-        detail_merge_prompt(settings, context.end - context.start, theme,
-                            proposal.model_dump(exclude={"event_ids"}), records),
+        f"detail-{candidate_id}-merge-v2", _DetailResponse, merge_prompt,
         None, fps, "全区間で確認した準備・動作・結果をつないでいます", fraction,
     )
+    detail = await _repair_detail_times(
+        session, detail, stage=f"detail-{candidate_id}-merge-v2", prompt=merge_prompt,
+        duration=context.end - context.start, video_factory=None, fps=fps, fraction=fraction,
+    )
+    for span in detail.segments:
+        # Do not create footage out of unobserved gaps between selected scenes.
+        if not any(
+            neighborhood.start <= context.start + span.start
+            and context.start + span.end <= neighborhood.end
+            for neighborhood in neighborhoods
+        ):
+            issues.append("詳細確認していない時間帯を含む切り出しは採用できません。")
+    invalid_anchors = False
+    if settings.structure == "intro_conclusion":
+        anchors = sorted(seeds, key=lambda item: item["start"])
+        if len(detail.segments) != 2 or not all(
+            context.start + span.start < anchor["end"]
+            and context.start + span.end > anchor["start"]
+            for span, anchor in zip(detail.segments, anchors)
+        ):
+            invalid_anchors = True
+            issues.append("元動画の導入と最終結論の両方に対応する2区間を確認できません。")
     observed_evidence = [item for record in records for item in record["evidence"]]
     for evidence in detail.evidence:
         if not any(item["phase"] == evidence.phase and abs(item["time"] - evidence.time) <= 0.001
@@ -1736,6 +1847,13 @@ async def _detail_in_windows(
     if issues:
         detail = detail.model_copy(update={"missing_context": list(dict.fromkeys([*detail.missing_context, *issues]))})
     candidate = gate_candidate(detail, context, source_duration, settings, candidate_id)
+    if invalid_anchors or any(not any(
+        neighborhood.start <= span.start and span.end <= neighborhood.end
+        for neighborhood in neighborhoods
+    ) for span in candidate.segments):
+        candidate = candidate.model_copy(update={
+            "segments": [], "evidence": [], "status": "rejected", "complete": False,
+        })
     duration = sum(segment.end - segment.start for segment in candidate.segments)
     if candidate.segments and settings.min_seconds <= duration <= settings.max_seconds:
         montage_name = _digest({"candidate": candidate_id, "purpose": "montage-v1"})[:32]
@@ -1744,7 +1862,7 @@ async def _detail_in_windows(
         await make_analysis_montage(source, montage, candidate, settings)
         review, _ = await _review_video(
             session, montage, candidate, settings, stage=f"detail-{candidate_id}-coherence-v1",
-            message="つないだ映像の準備・動作・結果を確認しています", fraction=fraction,
+            message="つないだ映像の準備・動作・結果を確認しています", fraction=fraction, full_summary=full_summary,
         )
         if review.status != "passed":
             candidate.warnings = list(dict.fromkeys([
@@ -1805,6 +1923,36 @@ async def analyze_video(
             )
             for response, part, cached, metadata in parts:
                 prefix = None if part == window else f"event-{index:05d}-{_digest(part.model_dump())[:12]}"
+                invalid = sum(
+                    not 0 <= event.local_start < event.local_end <= part.end - part.start
+                    for event in response.events
+                )
+                if invalid:
+                    repair_stage = f"scan-repair-{index}-{_digest(part.model_dump())[:20]}"
+                    repair_path = session.cache_dir / f"v-{_digest(repair_stage)[:32]}.mp4"
+
+                    async def repair_video(w: Span = part, path: Path = repair_path) -> Path:
+                        return await make_analysis_clip(source, path, w.start, w.end, min(info.fps, settings.scan_fps))
+
+                    corrected, repair_cached = await session.request(
+                        repair_stage, _ScanResponse,
+                        scan_prompt(settings, part.end - part.start, index, len(windows))
+                        + "\n前回は範囲外の時刻がありました。実際の添付をもう一度観察してください。"
+                        + f" 添付開始は0秒、最後は{part.end - part.start:.6f}秒です。"
+                          " 時刻を推測や補正せず、実際に確認した添付内の経過秒を返してください。",
+                        repair_video, min(info.fps, settings.scan_fps),
+                        f"全編確認 {index + 1}/{len(windows)}：範囲外の時刻を再確認しています",
+                        0.05 + 0.45 * index / len(windows),
+                    )
+                    # Never replace valid observations with an empty or less
+                    # complete retry merely because its invalid count is zero.
+                    valid_before = len(response.events) - invalid
+                    invalid_after = sum(
+                        not 0 <= event.local_start < event.local_end <= part.end - part.start
+                        for event in corrected.events
+                    )
+                    if invalid_after < invalid and len(corrected.events) - invalid_after >= valid_before:
+                        response, cached, metadata = corrected, repair_cached, dict(session.last_input_metadata)
                 scan, scan_warnings = _convert_scan(response, part, index, event_prefix=prefix)
                 scans.append(scan)
                 warnings.extend(scan_warnings)
@@ -1838,10 +1986,18 @@ async def analyze_video(
         proposals = proposals[: min(settings.max_clips * 2, 16)]
         for index, proposal in enumerate(proposals):
             _check_cancelled(cancelled)
+            if sum(item.selected for item in rank_candidates(candidates, settings.max_clips)) >= settings.max_clips:
+                break
             if not proposal.event_ids or any(event_id not in events for event_id in proposal.event_ids):
                 warnings.append(f"候補「{proposal.title}」の参照場面が確認できないため採用しませんでした。")
                 continue
-            seeds = [events[event_id] for event_id in proposal.event_ids]
+            seeds = sorted((events[event_id] for event_id in proposal.event_ids), key=lambda event: event["start"])
+            if settings.structure == "intro_conclusion" and (
+                len(seeds) != 2 or seeds[0]["end"] > seeds[1]["start"]
+                or seeds[0]["start"] >= info.duration / 3 or seeds[1]["end"] <= info.duration * 2 / 3
+            ):
+                warnings.append(f"候補「{proposal.title}」は動画冒頭と末尾の異なる場面を参照していません。")
+                continue
             padding = max(5.0, min(20.0, settings.max_seconds * 0.25))
             context = Span(
                 start=max(0.0, min(event["start"] for event in seeds) - padding),
@@ -1862,18 +2018,41 @@ async def analyze_video(
                 return await make_analysis_clip(source, path, w.start, w.end, fps)
 
             # Convert proposal references to LOCAL time for the detail model as well.
-            if context.end - context.start <= video_window_seconds(fps) and not use_windows:
+            if (settings.structure != "intro_conclusion"
+                    and context.end - context.start <= video_window_seconds(fps) and not use_windows):
                 try:
+                    direct_prompt = detail_prompt(
+                        settings, context.end - context.start, synthesis.theme,
+                        {**_proposal_in_window(proposal, seeds, context), "whole_video_summary": synthesis.summary},
+                    )
                     detail, _ = await session.request(
-                        "detail-" + candidate_id, _DetailResponse,
-                        detail_prompt(settings, context.end - context.start, synthesis.theme,
-                                      _proposal_in_window(proposal, seeds, context)),
+                        "detail-" + candidate_id, _DetailResponse, direct_prompt,
                         make_detail, fps, message, fraction,
+                    )
+                    detail = await _repair_detail_times(
+                        session, detail, stage="detail-" + candidate_id, prompt=direct_prompt,
+                        duration=context.end - context.start, video_factory=make_detail, fps=fps, fraction=fraction,
                     )
                     note = _image_input_note(session.last_input_metadata, settings.detail_fps)
                     if note:
                         warnings.append(f"候補「{proposal.title}」の再確認: " + note)
-                    candidates.append(gate_candidate(detail, context, info.duration, settings, candidate_id))
+                    candidate = gate_candidate(detail, context, info.duration, settings, candidate_id)
+                    needs_global_review = settings.structure == "whole" and settings.mode != "visual"
+                    if candidate.status == "accepted" and (len(candidate.segments) > 1 or needs_global_review):
+                        from .media import make_analysis_montage
+
+                        montage_name = _digest({"candidate": candidate_id, "purpose": "direct-montage-v2"})[:32]
+                        montage = session.cache_dir / f"v-{montage_name}.mp4"
+                        await make_analysis_montage(source, montage, candidate, settings)
+                        review, _ = await _review_video(
+                            session, montage, candidate, settings, stage=f"detail-{candidate_id}-coherence-v2",
+                            message="つないだ映像と全編の結論を照合しています", fraction=fraction,
+                            full_summary=synthesis.summary,
+                        )
+                        if review.status != "passed":
+                            candidate.status, candidate.complete = "needs_review", False
+                            candidate.warnings.extend([review.reason, *review.warnings])
+                    candidates.append(candidate)
                     continue
                 except StudioInputTooLarge:
                     _atomic_json(split_marker, {"split": True})
@@ -1881,10 +2060,24 @@ async def analyze_video(
             candidate, notes = await _detail_in_windows(
                 session, source, context, info.duration, fps, settings, synthesis.theme,
                 proposal, seeds, candidate_id, message, fraction, force_split=use_windows,
+                full_summary=synthesis.summary,
             )
             candidates.append(candidate)
             warnings.extend(notes)
-        ranked = rank_candidates(candidates, settings.max_clips)
+        ranked_all = rank_candidates(candidates, settings.max_clips)
+        # Internal alternatives are never additional public candidates.
+        ranked = [
+            candidate for candidate in ranked_all
+            if candidate.status != "rejected"
+            and (settings.structure != "intro_conclusion" or candidate.status == "accepted")
+            and settings.min_seconds
+            <= sum(span.end - span.start for span in candidate.segments) <= settings.max_seconds
+        ][:settings.max_clips]
+        if len(ranked) < len(ranked_all):
+            warnings.append("指定本数を超える案や、条件を満たさない案は候補一覧から除きました。")
+            for candidate in ranked_all:
+                if candidate not in ranked and candidate.status != "accepted":
+                    warnings.extend(f"不採用「{candidate.title}」: {reason}" for reason in candidate.warnings)
         if not any(candidate.status == "accepted" for candidate in ranked):
             warnings.append("自動採用できる候補はありませんでした。要確認の理由を確認してください。")
         warnings.extend(session.backend.cleanup_warnings)

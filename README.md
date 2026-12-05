@@ -8,7 +8,7 @@
 
 ## Windows で始める — Python の準備は不要です
 
-1. **[最新版のダウンロード](https://github.com/dcftradingcrypt/openreel-jp/releases/latest)** を開き、Assets から **`OpenReelJP-0.3.8-Windows-x64.zip`** を保存します。対象は **Windows 10 / 11 の64ビット版** です。`Source code` は開発者向けなので、通常はこちらの Windows ZIP を選びます。
+1. **[最新版のダウンロード](https://github.com/dcftradingcrypt/openreel-jp/releases/latest)** を開き、Assets から **`OpenReelJP-0.3.9-Windows-x64.zip`** を保存します。対象は **Windows 10 / 11 の64ビット版** です。`Source code` は開発者向けなので、通常はこちらの Windows ZIP を選びます。
 2. ZIP を右クリックして **「すべて展開」** し、展開先の **`OpenReelJP.exe`** を開きます。周りのファイルも必要なので、EXE だけを別の場所へ移さず、フォルダ一式を残します。
 3. ブラウザに日本語画面が開きます。初回に準備の案内が出たら **「動画処理の準備」** を押します。動画処理ツール FFmpeg / ffprobe を配布元から取得します。
 4. **ChatGPT / Gemini / 自分で区間を選ぶ** のどれかを選びます。まず書き出しを試すなら、ログイン不要の **「自分で区間を選ぶ」** で始められます。
@@ -20,7 +20,7 @@ YouTube の取得に必要な Deno と yt-dlp の補助スクリプトは Window
 
 **詳しい最初の1本の手順 → [GETTING_STARTED_JA.md](GETTING_STARTED_JA.md)**
 
-**0.3.8 では、Geminiが一時的な503を返すと一度で作業全体を停止していた処理を修正しました。** 失敗した生成依頼だけを待機して再送し、待機時間と再送回数を表示します。復旧設定がオンなら、再送後も503が続く場合は別の対応Flashへ一度だけ切り替えます。保存済みの区間と累積の依頼回数を引き継ぎます。報告された実動画での完走確認は未完了です。[更新・復旧手順](GETTING_STARTED_JA.md#以前のwindows配布版から更新する) / [対応内容と確認できた範囲](VALIDATION.md)
+**0.3.9 では、動画全体の意味に沿って短編を作る構成を選べるようにしました。** 「動画全体の要点と結論」「冒頭の導入＋最終結論だけ」「独立した見どころごと」から選択できます。離れた必要場面を組み合わせ、実際につないだ映像を確認します。候補の本数は指定以下とし、尺外や書き出せない案を一覧に出しません。既存の作業から「構成を変えて作り直す」で元動画と設定を引き継げます。以前の候補や完成動画は保持し、別の作業として再分析します。[操作手順](GETTING_STARTED_JA.md) / [確認記録](VALIDATION.md)
 
 ## 3つの使い方
 
@@ -184,7 +184,7 @@ Gemini のバッチ処理では、`GEMINI_API_KEY` または `GOOGLE_API_KEY` �
 .venv/bin/python -m openreel.studio.cli run "/path/to/元動画.mp4" --mode visual --analyze-only
 ```
 
-`--analyze-only` は候補作成まで、省略すると自動採用された選択候補の書き出しまで進みます。`--model`、`--max-seconds`、`--clips`、`--instructions`、`--settings` を指定できます。ChatGPT の初回ログインと手動の区間指定は、ブラウザ画面から行ってください。
+`--analyze-only` は候補作成まで、省略すると自動採用された選択候補の書き出しまで進みます。`--model`、`--max-seconds`、`--clips`、`--structure`（whole / intro_conclusion / highlights）、`--instructions`、`--settings` を指定できます。ChatGPT の初回ログインと手動の区間指定は、ブラウザ画面から行ってください。
 
 ```bash
 .venv/bin/python -m openreel.studio.cli resume YOUR_JOB_ID --max-model-calls 120

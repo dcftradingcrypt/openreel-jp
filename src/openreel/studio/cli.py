@@ -26,6 +26,7 @@ def arguments() -> argparse.ArgumentParser:
     run.add_argument("--data-dir", type=Path, default=Path("openreel_jp_data"))
     run.add_argument("--settings", type=Path, help="StudioSettings形式のJSON")
     run.add_argument("--mode", choices=["visual", "speech", "mixed"], default="visual")
+    run.add_argument("--structure", choices=["whole", "intro_conclusion", "highlights"], default="whole")
     run.add_argument("--model", default=os.environ.get("OPENREEL_JP_MODEL", DEFAULT_GEMINI_MODEL))
     run.add_argument("--max-seconds", type=float, default=60)
     run.add_argument("--clips", type=int, default=3)
@@ -66,6 +67,7 @@ async def run_job(args) -> int:
                 if args.settings
                 else {
                     "mode": args.mode,
+                    "structure": args.structure,
                     "model": args.model,
                     "max_seconds": args.max_seconds,
                     "max_clips": args.clips,
