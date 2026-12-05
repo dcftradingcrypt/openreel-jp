@@ -1,7 +1,7 @@
 """User-initiated FFmpeg preparation, scoped to this application's data folder.
 
-The application does not redistribute FFmpeg. Windows users download the
-published Gyan essentials ZIP and its SHA-256 directly from the distributor.
+The application does not redistribute FFmpeg. Windows users download Gyan's
+version-pinned essentials ZIP and verify it against the pinned publisher hash.
 """
 
 from __future__ import annotations
@@ -26,8 +26,11 @@ from openreel.studio import __version__
 from openreel.studio.runtime import configure_media_path
 from openreel.studio.store import atomic_json
 
-DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-DISTRIBUTOR_URL = "https://www.gyan.dev/ffmpeg/builds/"
+# Publisher's official GitHub mirror, linked from https://www.gyan.dev/ffmpeg/builds/.
+# Source release: https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+DOWNLOAD_URL = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+DOWNLOAD_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+DISTRIBUTOR_URL = "https://github.com/GyanD/codexffmpeg/releases/tag/9.1"
 MAX_DOWNLOAD = 400 * 1024**2
 MAX_UNPACKED = 1500 * 1024**2
 _OPERATIONS = {"directory", "checksum", "download", "extract", "verify", "install"}
@@ -49,9 +52,6 @@ _VALIDATION_MESSAGES = {
     "配布ファイルの構成が想定と異なります。",
     "動画処理に必要なファイルが配布ファイルにありません。",
     "動画処理ツールの起動を確認できませんでした。",
-    "安全な接続で照合情報を取得できませんでした。",
-    "配布ファイルの照合情報が正しくありません。",
-    "配布ファイルの照合情報を読み取れませんでした。",
     "安全な接続で配布ファイルを取得できませんでした。",
     "配布元の照合値と一致しませんでした。少し待って「再試行」を押してください。",
 }
@@ -207,22 +207,11 @@ class MediaSetup:
         operation = "directory"
         try:
             temporary.mkdir(parents=True)
-            operation = "checksum"
+            operation = "download"
             timeout = httpx.Timeout(60, connect=20)
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                checksum = await client.get(DOWNLOAD_URL + ".sha256")
-                checksum.raise_for_status()
-                if any(r.url.scheme != "https" for r in [*checksum.history, checksum]):
-                    raise ValueError("安全な接続で照合情報を取得できませんでした。")
-                if len(checksum.content) > 10240:
-                    raise ValueError("配布ファイルの照合情報が正しくありません。")
-                match = re.match(r"\s*([a-fA-F0-9]{64})(?:\s|$)", checksum.text)
-                if not match:
-                    raise ValueError("配布ファイルの照合情報を読み取れませんでした。")
-                expected = match[1].lower()
                 size = 0
                 digest = hashlib.sha256()
-                operation = "download"
                 async with client.stream("GET", DOWNLOAD_URL) as response:
                     response.raise_for_status()
                     if any(r.url.scheme != "https" for r in [*response.history, response]):
@@ -240,8 +229,9 @@ class MediaSetup:
                             output.write(block)
                             self.progress = min(0.85, size / total * 0.85) if total else 0.2
                             self.message = f"動画処理ツールを取得しています（{size // 1024**2} MB）。"
-                if digest.hexdigest() != expected:
-                    raise ValueError("配布元の照合値と一致しませんでした。少し待って「再試行」を押してください。")
+            operation = "checksum"
+            if digest.hexdigest() != DOWNLOAD_SHA256:
+                raise ValueError("配布元の照合値と一致しませんでした。少し待って「再試行」を押してください。")
             self.progress = 0.9
             self.message = "ファイルを照合し、動画処理ツールの起動を確認しています。"
             operation = "extract"
@@ -255,7 +245,7 @@ class MediaSetup:
             operation = "verify"
             await verify_tools(prepared)
             operation = "install"
-            atomic_json(prepared / "download.json", {"url": DOWNLOAD_URL, "sha256": expected})
+            atomic_json(prepared / "download.json", {"url": DOWNLOAD_URL, "sha256": DOWNLOAD_SHA256})
             if destination.exists():
                 os.replace(destination, backup)
             try:

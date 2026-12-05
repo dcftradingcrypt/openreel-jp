@@ -1,5 +1,17 @@
 # OpenReel JP — 検証記録
 
+## 0.3.4: 公式配布元の503へ対応
+
+対応日: 2026-12-05
+
+[Windowsソース版の実行記録](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47526821549)で、`www.gyan.dev` のFFmpeg ZIP取得がHTTP 503になったことを確認しました。一般的な接続不良や容量不足と推測せず、実際のHTTP応答を根拠に取得先を変更しています。
+
+[Gyanの公式ページ](https://www.gyan.dev/ffmpeg/builds/)が案内する[公式GitHub配布](https://github.com/GyanD/codexffmpeg/releases/tag/9.1)から、`ffmpeg-9.1-essentials_build.zip`を実際に取得しました。119,467,219バイト、SHA256 `b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd`で、Gyanの照合値とGitHubのasset digestの両方に一致しています。ZIPのCRCとffmpeg.exe・ffprobe.exeの存在も確認しました。
+
+アプリはこの版と照合値を固定し、取得後の照合・HTTPS・展開構造の検査を維持します。同じ配布元の本物のファイルを使い、動画の送信や別のAI依頼は行いません。0.3.3で行った合成動画確認機能の削除と、実際の準備失敗の記録も引き継ぎます。
+
+**利用者の本番で報告されたGeminiの404は、引き続き原因未特定です。** FFmpegの503は別の障害です。
+
 ## 0.3.3: 本番の作業から直接再開する操作へ戻す
 
 対応日: 2026-12-05

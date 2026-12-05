@@ -119,20 +119,16 @@ function Ensure-FFmpeg {
         if (-not $PrepareFFmpeg) {
             throw 'FFmpeg and ffprobe are required. In a disposable CI runner, use -PrepareFFmpeg.'
         }
-        # ffmpeg.org/download.html links to Gyan's Windows builds. The ZIP and
-        # provider SHA-256 come from the same documented release endpoint.
+        # Gyan's builds page links to this official GitHub release mirror.
+        # Keep the same pinned package and SHA-256 as the production installer.
         # This extracts tools to the CI temp directory; no installer, machine
         # setting, or automatic license-acceptance flag is involved.
-        $downloadUrl = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+        $downloadUrl = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+        $checksum = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
         $archive = Join-Path $temporaryRoot 'ffmpeg-essentials.zip'
-        $checksumPath = Join-Path $temporaryRoot 'ffmpeg-essentials.zip.sha256'
         $destination = Join-Path $temporaryRoot 'ffmpeg'
-        Write-Host 'Preparing FFmpeg from the Windows builds linked by ffmpeg.org.'
+        Write-Host 'Preparing FFmpeg 9.1 from Gyan official GitHub distribution.'
         Invoke-WebRequest -Uri $downloadUrl -OutFile $archive -TimeoutSec 180
-        Invoke-WebRequest -Uri ($downloadUrl + '.sha256') -OutFile $checksumPath -TimeoutSec 30
-        $checksumText = [IO.File]::ReadAllText($checksumPath)
-        $checksum = [regex]::Match($checksumText, '(?i)\b[0-9a-f]{64}\b').Value
-        if (-not $checksum) { throw 'The FFmpeg provider did not return a SHA-256 checksum.' }
         $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
         if ($actual -ine $checksum) { throw 'The downloaded FFmpeg ZIP does not match its SHA-256 checksum.' }
         Expand-Archive -LiteralPath $archive -DestinationPath $destination

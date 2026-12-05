@@ -107,13 +107,8 @@ class Distributor:
 
     async def handle(self, request):
         self.requests.append(str(request.url))
-        if str(request.url) == media_setup.DOWNLOAD_URL + ".sha256":
-            if self.fault == "checksum_downgrade":
-                return httpx.Response(302, headers={"location": "http://checksum.example.invalid/sha256"})
-            content = "0" * 64 if self.fault == "checksum_mismatch" else self.checksum
-            return httpx.Response(200, content=content.encode())
         if request.url.scheme == "http":
-            return httpx.Response(200, content=self.checksum.encode())
+            return httpx.Response(200, content=self.archive)
         assert str(request.url) == media_setup.DOWNLOAD_URL
         if self.block_download:
             self.entered.set()
@@ -122,6 +117,8 @@ class Distributor:
             raise httpx.ConnectError("synthetic offline state", request=request)
         if self.fault == "download_downgrade":
             return httpx.Response(302, headers={"location": "http://download.example.invalid/ffmpeg.zip"})
+        if self.fault == "checksum_mismatch":
+            return httpx.Response(200, content=self.archive + b"CHANGED")
         return httpx.Response(200, content=self.archive)
 
 
@@ -134,6 +131,7 @@ def installer(tmp_path, monkeypatch):
         return original_client(transport=httpx.MockTransport(distributor.handle), **kwargs)
 
     monkeypatch.setattr(media_setup.httpx, "AsyncClient", client_factory)
+    monkeypatch.setattr(media_setup, "DOWNLOAD_SHA256", distributor.checksum)
     monkeypatch.setattr(media_setup, "media_available", lambda: False)
     monkeypatch.setattr(media_setup, "configure_media_path", lambda directory: None)
     verifier = AsyncMock()
@@ -162,7 +160,7 @@ async def test_successful_install_is_verified_then_promoted(installer, tmp_path)
     assert not list((tmp_path / "tools").glob(".download-*"))
 
 
-@pytest.mark.parametrize("fault", ["checksum_downgrade", "download_downgrade", "checksum_mismatch", "offline"])
+@pytest.mark.parametrize("fault", ["download_downgrade", "checksum_mismatch", "offline"])
 async def test_failed_download_is_visible_retryable_and_leaves_no_partial_install(installer, tmp_path, fault):
     setup, distributor, verifier = installer
     distributor.fault = fault
