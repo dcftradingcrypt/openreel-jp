@@ -195,7 +195,7 @@ def describe_gemini_error(
             message = (
                 "Geminiが解析に必要な情報を参照できませんでした（HTTP 404）。"
                 "モデルと動画のどちらが原因かは特定できていません。"
-                "エラーの詳細を確認し、この作業から接続確認または再開を行ってください。"
+                "エラーの詳細を確認し、この作業から続きの処理を再開してください。"
             )
     elif status_code in (408, 504) or names & {"TimeoutError", "TimeoutException"}:
         code = "GEMINI_TIMEOUT"

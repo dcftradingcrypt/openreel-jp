@@ -90,7 +90,6 @@ async def editor(tmp_path, monkeypatch):
     manager = app.state.manager
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         yield client, manager
-    await app.state.connection_check.close()
     await manager.shutdown()
 
 
@@ -483,95 +482,6 @@ async def test_review_resume_preserves_candidates_and_reuses_only_unchanged_rend
     assert job["model_history"][0]["action"] == "render"
     assert job["exports"]["scene-1"]["review"]["model"] == "gemini-3.8-flash"
     assert job["exports"]["scene-1"]["review"]["api_version"] == "v1"
-
-
-async def test_live_check_is_explicit_scoped_and_blocks_overlapping_gemini_jobs(editor, silent_video, monkeypatch):
-    from openreel.studio import connection_check as checks
-
-    client, manager = editor
-    checker = client._transport.app.state.connection_check
-    entered, release = asyncio.Event(), asyncio.Event()
-    calls = []
-
-    async def sample(path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"sample")
-
-    class Backend:
-        cleanup_warnings = []
-        operation = "generate"
-
-        def __init__(self, api_key, model, **kwargs):
-            assert api_key == TEST_KEY
-            calls.append(model)
-
-        async def prepare(self):
-            pass
-
-        async def generate(self, schema, prompt, video, fps, reserve, cancelled):
-            reserve()
-            entered.set()
-            await release.wait()
-            return schema(window_summary="色の図形が動く", events=[], warnings=[])
-
-        async def close(self):
-            pass
-
-    monkeypatch.setattr(checks, "create_sample", sample)
-    monkeypatch.setattr(checks, "_GeminiBackend", Backend)
-    await client.post("/api/connection", json={"api_key": TEST_KEY})
-    status = await client.get("/api/connection/check", params={"model": "gemini-3.8-flash"})
-    assert status.json()["status"] == "idle" and calls == []
-    start = await client.post("/api/connection/check", json={"model": "gemini-3.8-flash"})
-    assert start.status_code == 200 and start.json()["active"] is True
-    await asyncio.wait_for(entered.wait(), 5)
-    duplicate = await client.post("/api/connection/check", json={"model": "gemini-3.8-flash"})
-    assert duplicate.status_code == 400 and calls == ["gemini-3.8-flash"]
-    blocked = await client.post("/api/jobs", json={"input_path": str(silent_video)})
-    assert blocked.status_code == 400 and "接続確認" in blocked.text
-    other = (await client.get("/api/connection/check", params={"model": "gemini-3.6-flash"})).json()
-    assert other["status"] == "idle" and other["active"] is True
-    assert other["active_model"] == "gemini-3.8-flash"
-    release.set()
-    await checker.task
-    result = (await client.get("/api/connection/check", params={"model": "gemini-3.8-flash"})).json()
-    assert result["status"] == "passed" and result["model_calls"] == 1
-    assert result["scope"] == "sample_video" and result["full_job_verified"] is False
-    assert TEST_KEY not in json.dumps(result)
-    await client.post("/api/connection", json={"api_key": "different-test-key"})
-    changed = await client.get("/api/connection/check", params={"model": "gemini-3.8-flash"})
-    assert changed.json()["status"] == "idle"
-    assert manager.store.all() == []
-
-
-async def test_key_change_rechecks_running_jobs_after_waiting_for_check_cleanup(editor, silent_video, monkeypatch):
-    client, manager = editor
-    checker = client._transport.app.state.connection_check
-    await client.post("/api/connection", json={"api_key": TEST_KEY})
-    cancelling, allow_cancel, analyzing = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    original_cancel = checker.cancel
-
-    async def delayed_cancel():
-        cancelling.set()
-        await allow_cancel.wait()
-        return await original_cancel()
-
-    async def blocking_analysis(**kwargs):
-        analyzing.set()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(checker, "cancel", delayed_cancel)
-    monkeypatch.setattr(analysis, "analyze_video", blocking_analysis)
-    change = asyncio.create_task(client.post("/api/connection", json={"api_key": "new-key"}))
-    await asyncio.wait_for(cancelling.wait(), 5)
-    created = await client.post("/api/jobs", json={"input_path": str(silent_video)})
-    assert created.status_code == 201
-    await asyncio.wait_for(analyzing.wait(), 5)
-    allow_cancel.set()
-    response = await change
-    assert response.status_code == 400
-    assert manager.api_key == TEST_KEY
-    await manager.cancel(created.json()["id"])
 
 
 def test_only_single_youtube_video_urls_are_allowed():

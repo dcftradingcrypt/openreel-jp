@@ -332,11 +332,11 @@ async def test_prepare_is_idempotent_pins_api_and_does_not_override_normal_outpu
         if request.method == "GET":
             return _model_metadata(httpx)
         config = json.loads(request.content)["generationConfig"]
-        assert config["maxOutputTokens"] == 4096
-        assert config["thinkingConfig"]["thinking_level"] == "LOW"
+        assert "maxOutputTokens" not in config
+        assert "thinkingConfig" not in config
         return httpx.Response(200, json=_model_response(_SCHEMA_RESPONSES[0][1]))
 
-    async with _backend(monkeypatch, handle, max_output_tokens=4096, thinking_level="LOW") as backend:
+    async with _backend(monkeypatch, handle) as backend:
         await asyncio.gather(backend.prepare(), backend.prepare())
         await backend.generate(analysis._ScanResponse, "fixture", None, 1, lambda: reserved.append(1), lambda: False)
         await backend.generate(analysis._ScanResponse, "fixture", None, 1, lambda: reserved.append(1), lambda: False)
@@ -429,7 +429,7 @@ async def test_incomplete_response_is_never_accepted_or_automatically_continued(
             response["continuationToken"] = "must-not-follow-without-new-reservation"
         return httpx.Response(200, json=response)
 
-    async with _backend(monkeypatch, handle, max_output_tokens=4096, thinking_level="LOW") as backend:
+    async with _backend(monkeypatch, handle) as backend:
         with pytest.raises(analysis.StudioAnalysisError) as caught:
             await backend.generate(
                 analysis._ScanResponse, "fixture", None, 1, lambda: reserved.append(1), lambda: False,

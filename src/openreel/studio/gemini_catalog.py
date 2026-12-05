@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_API_VERSION = "v1"
@@ -64,17 +64,6 @@ _VIDEO_MODELS = (
     ),
 )
 _BY_ID = {model.id: model for model in _VIDEO_MODELS}
-
-
-def connection_check_thinking_level(model: str) -> Literal["LOW"] | None:
-    """Use LOW only for exact models whose cards document this capability.
-
-    All current registry entries support LOW. Recheck this when adding models.
-    Saved legacy/unknown models must not receive a guessed thinking parameter:
-    Gemini 2.5 supports thinkingBudget, not thinkingLevel.
-    https://aistudio.google.com/docs/thinking?generate-content=true
-    """
-    return "LOW" if model.strip().removeprefix("models/") in _BY_ID else None
 
 
 def _read(item: Any, name: str, rest_name: str | None = None) -> Any:

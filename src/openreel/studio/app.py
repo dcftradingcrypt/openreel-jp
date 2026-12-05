@@ -21,7 +21,6 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from openreel.studio import __version__
 from openreel.studio.chatgpt_auth import ChatGPTAuthError
-from openreel.studio.connection_check import GeminiConnectionCheck
 from openreel.studio.gemini_catalog import GEMINI_API_VERSION, filter_gemini_models, recommend_gemini_model
 from openreel.studio.jobs import VIDEO_SUFFIXES, JobManager
 from openreel.studio.media import MediaError
@@ -38,10 +37,6 @@ class RequestModel(BaseModel):
 class ConnectionRequest(RequestModel):
     api_key: str = Field(default="", max_length=512)
     model: str | None = Field(default=None, max_length=200)
-
-
-class ConnectionCheckRequest(RequestModel):
-    model: str = Field(min_length=1, max_length=200)
 
 
 class CreateRequest(RequestModel):
@@ -84,22 +79,18 @@ def create_app(
     root = Path(data_dir) if data_dir is not None else default_data_dir()
     manager = JobManager(root)
     media_setup = MediaSetup(root)
-    connection_check = GeminiConnectionCheck(root)
-    connection_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         try:
             yield
         finally:
-            await connection_check.close()
             await media_setup.close()
             await manager.shutdown()
 
     app = FastAPI(title="OpenReel JP", version=__version__, lifespan=lifespan)
     app.state.manager = manager
     app.state.media_setup = media_setup
-    app.state.connection_check = connection_check
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 
     @app.middleware("http")
@@ -155,10 +146,7 @@ def create_app(
             "data_dir": str(manager.store.root),
             "warnings": manager.store.warnings,
             "providers": {
-                "gemini": {
-                    "configured": bool(manager.api_key), "model": manager.default_model,
-                    "check_active": connection_check.active,
-                },
+                "gemini": {"configured": bool(manager.api_key), "model": manager.default_model},
                 "chatgpt": chatgpt,
                 "manual": {"available": True},
             },
@@ -245,60 +233,20 @@ def create_app(
     async def connect(body: ConnectionRequest):
         key = body.api_key.strip()
         selected = StudioSettings(model=body.model).model if body.model and body.model.strip() else None
-        async with connection_lock:
-            if key and key != manager.api_key:
-                if manager.provider_busy("gemini"):
-                    raise ValueError("Geminiを使う作業を停止してから接続設定を変更してください。")
-                await connection_check.cancel()
-                if manager.provider_busy("gemini"):
-                    raise ValueError("Geminiを使う作業を停止してから接続設定を変更してください。")
-                manager.api_key = key
-            if selected:
-                manager.default_model = selected
-            return {"configured": bool(manager.api_key), "model": manager.default_model, "verified": False}
+        if key and key != manager.api_key:
+            if manager.provider_busy("gemini"):
+                raise ValueError("Geminiを使う作業を停止してから接続設定を変更してください。")
+            manager.api_key = key
+        if selected:
+            manager.default_model = selected
+        return {"configured": bool(manager.api_key), "model": manager.default_model, "verified": False}
 
     @app.delete("/api/connection")
     async def disconnect():
-        async with connection_lock:
-            if manager.provider_busy("gemini"):
-                raise ValueError("処理を停止してから接続設定を消してください。")
-            await connection_check.cancel()
-            if manager.provider_busy("gemini"):
-                raise ValueError("処理を停止してから接続設定を消してください。")
-            manager.api_key = ""
-            return {"configured": False}
-
-    def checked_status(model: str) -> dict:
-        result = dict(connection_check.status(manager.api_key, model))
-        result["active"] = connection_check.active
-        result["error_details"] = manager.safe_error_details(result.get("error_details"))
-        if result.get("error"):
-            result["error"] = manager.safe_error(ValueError(result["error"]))
-        return result
-
-    @app.get("/api/connection/check")
-    async def get_connection_check(model: str):
-        selected = StudioSettings(model=model).model
-        return checked_status(selected)
-
-    @app.post("/api/connection/check")
-    async def start_connection_check(body: ConnectionCheckRequest):
-        selected = StudioSettings(model=body.model).model
-        async with connection_lock:
-            manager.require_key()
-            if manager.provider_busy("gemini"):
-                raise ValueError("Geminiを使う作業を停止してから接続を確認してください。")
-            if not media_available():
-                raise ValueError("先に「動画処理の準備」を完了してください。")
-            connection_check.start(manager.api_key, selected)
-            return checked_status(selected)
-
-    @app.delete("/api/connection/check")
-    async def cancel_connection_check(model: str):
-        selected = StudioSettings(model=model).model
-        async with connection_lock:
-            await connection_check.cancel()
-            return checked_status(selected)
+        if manager.provider_busy("gemini"):
+            raise ValueError("処理を停止してから接続設定を消してください。")
+        manager.api_key = ""
+        return {"configured": False}
 
     @app.get("/api/models")
     async def models(provider: str = "gemini"):
@@ -406,8 +354,6 @@ def create_app(
 
     @app.post("/api/jobs", status_code=201)
     async def create_job(body: CreateRequest):
-        if body.settings.provider == "gemini" and connection_check.active:
-            raise ValueError("短い動画での接続確認を終了してから、分析を始めてください。")
         if not media_available():
             raise ValueError("先に「動画処理の準備」を完了してください。")
         await manager.check_connection(body.settings)
@@ -441,8 +387,6 @@ def create_app(
     @app.post("/api/jobs/{job_id}/resume")
     async def resume_job(job_id: str, body: ResumeRequest | None = None):
         job = manager.store.get(job_id)
-        if job["settings"].get("provider", "gemini") == "gemini" and connection_check.active:
-            raise ValueError("短い動画での接続確認を終了してから、作業を再開してください。")
         if job.get("resume_action", "analyze") == "analyze" or job["settings"].get("review_export"):
             await manager.check_connection(StudioSettings.model_validate(job["settings"]))
         return manager.resume(
@@ -452,9 +396,6 @@ def create_app(
     @app.post("/api/jobs/{job_id}/render")
     async def render_job(job_id: str, body: RenderRequest):
         job = manager.store.get(job_id)
-        if (job["settings"].get("provider", "gemini") == "gemini"
-                and job["settings"].get("review_export") and connection_check.active):
-            raise ValueError("短い動画での接続確認を終了してから、書き出しを始めてください。")
         if job["settings"].get("review_export"):
             await manager.check_connection(StudioSettings.model_validate(job["settings"]))
         return manager.render(job_id, body.candidate_ids)

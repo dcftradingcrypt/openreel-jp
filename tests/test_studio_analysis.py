@@ -390,8 +390,6 @@ async def test_real_backend_cleans_uploaded_file_on_failure(tmp_path, failure):
     backend.model = "fixture-model"
     backend._prepared = False
     backend._prepare_lock = asyncio.Lock()
-    backend.max_output_tokens = None
-    backend.thinking_level = None
     backend.cleanup_warnings = []
     backend.client = SimpleNamespace(
         aio=SimpleNamespace(

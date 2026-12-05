@@ -523,28 +523,15 @@ async function geminiRecoveryChecks(origin) {
   Object.assign(job, { status: 'failed', stage: '全編を確認しています 1/10区間', progress: .05, report: null, resume_action: 'analyze', error: '選択したGeminiモデル、または送信済み動画が見つかりません。再開しても同じ場合は、接続設定で利用できるモデルを選び、新しい作業として動画を読み込んでください。', error_details: { provider: 'gemini', operation: 'generate', code: 'GEMINI_MODEL_NOT_FOUND', http_status: 404, model: 'gemini-2.5-flash' } });
   Object.assign(job.settings, { provider: 'gemini', model: 'gemini-2.5-flash' });
   const models = [{ id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }, { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash' }];
-  const idle = model => ({ status: 'idle', model, active: false, model_calls: 0, scope: 'sample_video', full_job_verified: false });
-  let check = idle(''), configured = true;
+  const configured = true;
   const requests = [];
   await context.route('**/api/**', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname;
     const json = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-    if (pathname === '/api/system') return json({ name: 'OpenReel JP', version: 'UI TEST', ffmpeg: true, ffprobe: true, providers: { gemini: { configured, check_active: check.active }, chatgpt: { configured: false }, manual: { available: true } } });
+    if (pathname === '/api/system') return json({ name: 'OpenReel JP', version: 'UI TEST', ffmpeg: true, ffprobe: true, providers: { gemini: { configured }, chatgpt: { configured: false }, manual: { available: true } } });
     if (pathname === '/api/jobs' && request.method() === 'GET') return json({ jobs: [job] });
     if (pathname === '/api/jobs/ui-fixture') return json(job);
     if (pathname === '/api/models') return json({ models, recommended_model: 'gemini-3.8-flash', verified: false });
-    if (pathname === '/api/connection') { configured = request.method() !== 'DELETE'; check = idle(''); return json({ configured, verified: false }); }
-    if (pathname === '/api/connection/check') {
-      if (request.method() === 'POST') {
-        const body = request.postDataJSON(); requests.push({ action: 'check', body });
-        check = { ...idle(body.model), status: 'running', active: true, active_model: body.model, stage: '2秒のテスト動画を送信しています。' };
-        await wait(200);
-        return json(check);
-      }
-      if (request.method() === 'DELETE') { requests.push({ action: 'stop-check' }); check = { ...check, status: 'cancelled', active: false, active_model: null }; return json(check); }
-      const model = url.searchParams.get('model');
-      return json(model === check.model ? check : { ...idle(model), active: check.active, active_model: check.active ? check.model : null });
-    }
     if (pathname.endsWith('/resume')) {
       const body = request.postDataJSON(); requests.push({ action: 'resume', body });
       if (body.model) job.settings.model = body.model;
@@ -557,50 +544,7 @@ async function geminiRecoveryChecks(origin) {
   });
   const page = await context.newPage(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto(`${origin}/#new`, { waitUntil: 'networkidle' });
-  await chooseProvider(page, 'gemini');
-  await page.waitForFunction(() => document.getElementById('model').value === 'gemini-3.8-flash');
-  assert.equal(requests.filter(request => request.action === 'check').length, 0, 'Model discovery must never start paid inference');
-  assert.match(await page.locator('#geminiCheckPanel').innerText(), /2秒.*最大1回/s);
-  await page.locator('#modelDetails > summary').click();
-  await page.locator('#model').selectOption('gemini-3.6-flash');
-  await page.locator('#geminiCheckStart').evaluate(button => { button.click(); button.click(); });
-  await page.locator('#geminiCheckCancel').waitFor({ state: 'visible' });
-  assert.equal(await page.locator('#geminiCheckStart').isDisabled(), true);
-  assert.equal(await page.locator('#analyzeButton').isDisabled(), true);
-  assert.equal(requests.filter(request => request.action === 'check').length, 1);
-  assert.equal(requests[0].body.model, 'gemini-3.6-flash');
-  await page.locator('#geminiCheckCancel').click();
-  await page.waitForFunction(() => document.getElementById('geminiCheckStatus').textContent.includes('中断しました'));
-  await page.locator('#geminiCheckStart').click();
-  await page.locator('#geminiCheckCancel').waitFor({ state: 'visible' });
-  check = { ...check, status: 'passed', active: false, active_model: null, model_calls: 1, checked_at: new Date().toISOString() };
-  await page.waitForFunction(() => document.getElementById('geminiCheckStatus').textContent.includes('元動画全体の解析・書き出しは、まだ確認していません'));
-  await page.locator('#geminiCheckDetails > summary').click();
-  await page.locator('#geminiCheckCopy').click();
-  const record = await page.evaluate(() => navigator.clipboard.readText());
-  assert.match(record, /gemini-3\.6-flash/); assert.match(record, /元動画全体の解析・書き出し: 未確認/);
-  assert.ok(record.split('\n').length >= 6);
-  await page.locator('#model').selectOption('gemini-3.8-flash');
-  assert.match(await page.locator('#geminiCheckStatus').innerText(), /未確認/);
-  assert.equal(await page.locator('#geminiCheckDetails').isVisible(), false);
-  await page.locator('#geminiCheckStart').click();
-  await page.locator('#geminiCheckCancel').waitFor({ state: 'visible' });
-  check = { ...check, status: 'failed', active: false, active_model: null, model_calls: 1, error: 'テスト：このモデルの接続を確認できませんでした。', error_details: { code: 'GEMINI_MODEL_NOT_FOUND', http_status: 404, api_version: 'v1', model_check: 'missing', file_check: 'not_checked', raw_response: 'private-must-not-be-copied' } };
-  await page.waitForFunction(() => document.getElementById('geminiCheckStatus').textContent.includes('このモデルの接続を確認できませんでした'));
-  await page.locator('#geminiCheckDetails > summary').click();
-  await page.locator('#geminiCheckCopy').click();
-  const failureRecord = await page.evaluate(() => navigator.clipboard.readText());
-  assert.match(failureRecord, /HTTP状態: 404/); assert.match(failureRecord, /モデルの確認: missing/);
-  assert.ok(!failureRecord.includes('private-must-not-be-copied'));
-  await page.screenshot({ path: path.join(screenshots, 'connection-check-failed-desktop-TEST.png'), fullPage: true });
-  await page.locator('#apiKey').fill('UI-only-replacement-key-never-sent-to-AI');
-  await page.locator('#connectButton').click();
-  await page.waitForFunction(() => document.getElementById('model').value === 'gemini-3.8-flash' && !document.getElementById('connectButton').disabled);
-  assert.equal(await page.locator('#geminiCheckDetails').isVisible(), false);
-  assert.match(await page.locator('#geminiCheckStatus').innerText(), /未確認/);
-  const checkCount = requests.filter(request => request.action === 'check').length;
-  await page.locator('[data-job-id="ui-fixture"]').click();
+  await page.goto(`${origin}/#job/ui-fixture`, { waitUntil: 'networkidle' });
   await page.locator('#resumeModel').waitFor();
   assert.equal(await page.locator('#resumeOptions').evaluate(element => element.open), true);
   assert.equal(await page.locator('#jobErrorDetails').evaluate(element => element.open), false);
@@ -627,35 +571,6 @@ async function geminiRecoveryChecks(origin) {
   assert.match(await page.locator('#resumeModelHint').innerText(), /API料金/);
   await wait(2300);
   assert.equal(await page.locator('#resumeModel').inputValue(), 'gemini-3.8-flash');
-  job.report = fixtureJob().report;
-  await page.locator('#renderButton').waitFor({ state: 'visible' });
-  assert.equal(await page.locator('#renderButton').isEnabled(), true);
-  const disabledWhilePreparing = await page.locator('#resumeCheckStart').evaluate(button => {
-    button.click();
-    return document.getElementById('renderButton').disabled;
-  });
-  assert.equal(disabledWhilePreparing, true, 'Gemini review exports must be disabled while the check request starts');
-  await page.locator('#resumeCheckCancel').waitFor({ state: 'visible' });
-  assert.equal(requests.filter(request => request.action === 'check').length, checkCount + 1);
-  assert.equal(requests.filter(request => request.action === 'check').at(-1).body.model, 'gemini-3.8-flash');
-  assert.equal(await page.locator('#resumeJob').isDisabled(), true);
-  assert.equal(await page.locator('#renderButton').isDisabled(), true);
-  job.settings.review_export = false;
-  await page.waitForFunction(() => !document.getElementById('renderButton').disabled);
-  assert.equal(check.active, true, 'Exports without AI review remain available during a check');
-  job.settings.provider = 'manual';
-  await page.waitForFunction(() => document.getElementById('summaryHeading').textContent === '切り抜きの指定');
-  assert.equal(await page.locator('#renderButton').isEnabled(), true, 'Manual exports remain available during a check');
-  job.settings.provider = 'gemini'; job.settings.review_export = true;
-  await page.waitForFunction(() => document.getElementById('summaryHeading').textContent === '動画の主題' && document.getElementById('renderButton').disabled);
-  check = { ...check, status: 'passed', active: false, active_model: null, model_calls: 1, checked_at: new Date().toISOString() };
-  await page.waitForFunction(() => document.getElementById('resumeCheckStatus').textContent.includes('2秒のテスト動画の送信と回答を確認しました'));
-  assert.equal(await page.locator('#renderButton').isEnabled(), true, 'Gemini review exports become available after the check finishes');
-  job.report = null;
-  await page.locator('#renderTray').waitFor({ state: 'hidden' });
-  await page.locator('#resumeCheckDetails > summary').click();
-  await page.locator('#resumeCheckCopy').click();
-  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /元動画全体の解析・書き出し: 未確認/);
   await assertNoOverflow(page);
   await page.screenshot({ path: path.join(screenshots, 'model-recovery-desktop-TEST.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -687,7 +602,7 @@ async function cleanup() {
   await manualChecks(origin);
   await candidateChecks(origin);
   await geminiRecoveryChecks(origin);
-  console.log(JSON.stringify({ ok: true, real_api_key_used: false, actual_input_ui: 'passed', official_login_states_stub: 'passed', media_setup_states_stub: 'passed', real_manual_export: 'passed', isolated_stub_candidate_ui: 'passed', gemini_recovery_and_sample_check_stub: 'passed', desktop_width: 1440, mobile_width: 390, screenshots }));
+  console.log(JSON.stringify({ ok: true, real_api_key_used: false, actual_input_ui: 'passed', official_login_states_stub: 'passed', media_setup_states_stub: 'passed', real_manual_export: 'passed', isolated_stub_candidate_ui: 'passed', gemini_recovery_stub: 'passed', desktop_width: 1440, mobile_width: 390, screenshots }));
   await cleanup();
 })().catch(async error => {
   console.error(error);

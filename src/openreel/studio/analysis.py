@@ -217,10 +217,7 @@ class _CallBudget:
 
 
 class _GeminiBackend:
-    def __init__(
-        self, api_key: str, model: str, *, max_output_tokens: int | None = None,
-        thinking_level: Literal["LOW"] | None = None,
-    ):
+    def __init__(self, api_key: str, model: str):
         if not api_key.strip():
             raise StudioAnalysisError("Gemini APIキーを設定してください。")
         try:
@@ -232,12 +229,6 @@ class _GeminiBackend:
             ) from error
         self.types = types
         self.model = model
-        if max_output_tokens is not None and (type(max_output_tokens) is not int or max_output_tokens <= 0):
-            raise ValueError("max_output_tokens must be a positive integer")
-        if thinking_level not in (None, "LOW"):
-            raise ValueError("Only the optional LOW thinking level is supported for connection checks")
-        self.max_output_tokens = max_output_tokens
-        self.thinking_level = thinking_level
         self._prepared = False
         self._prepare_lock = asyncio.Lock()
         self.operation = "prepare"
@@ -384,11 +375,6 @@ class _GeminiBackend:
                     response_json_schema=schema.model_json_schema(),
                     # Every inference request must have its own budget reservation.
                     automatic_continuation=False,
-                    max_output_tokens=self.max_output_tokens,
-                    thinking_config=(
-                        self.types.ThinkingConfig(thinking_level=self.thinking_level)
-                        if self.thinking_level else None
-                    ),
                 ),
             )
             self.operation = "response"
