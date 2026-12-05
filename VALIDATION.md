@@ -37,7 +37,16 @@ APIキー、元の応答本文、動画URI、継続token、HTTPヘッダー全�
 
 ### 確認状況
 
-新しいテストケース・合成動画・確認機能は追加していません。Linux側で既存296件が通過しました。PythonのRuff、画面のJavaScript構文確認、差分の空白確認も通過しています。SDKとの照合と独立したコードレビューで、継続回答・Filesの寿命・予算・中断・待機指定・モデル切り替えの境界を確認しました。Windowsの公開工程と配布物の取得結果は、公開後にこの節へ記録します。
+新しいテストケース・合成動画・確認機能は追加していません。Linux側とWindows側で既存296件が通過しました。PythonのRuff、画面のJavaScript構文確認、差分の空白確認も通過しています。SDKとの照合と独立したコードレビューで、継続回答・Filesの寿命・予算・中断・待機指定・モデル切り替えの境界を確認しました。
+
+公開コードは [`fdb10b662adc79fd68b6f897f7e61fe67d6b70e7`](https://github.com/dcftradingcrypt/openreel-jp/commit/fdb10b662adc79fd68b6f897f7e61fe67d6b70e7) です。[Windowsソース版の初回セットアップと再実行](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47548627916)および[Windows配布版の作成・実行](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47548628012)が成功しました。実際の配布EXEの起動、動画処理ツールの準備、手動指定した区間の書き出し、終了・再起動・作業復元を通っています。
+
+[v0.3.8の公開タグ](https://github.com/dcftradingcrypt/openreel-jp/releases/tag/v0.3.8)が上記コミットを指すことを確認しました。公開後のWindows ZIP・ソースZIP・SHA256一覧を取得し、GitHubのasset digestと公開SHA256一覧の両方に一致しました。両ZIP全体のCRC、EXE同梱、版番号0.3.8、再送対応画面を確認しました。ソース版の主要7ファイルも、Windowsの改行差を除いて上記コミットと一致しています。
+
+| 公開ファイル | バイト数 | SHA256 |
+| --- | ---: | --- |
+| `OpenReelJP-0.3.8-Windows-x64.zip` | 92,776,132 | `9ed0ba7f229bed2bec0d3ecfeba40771efab1bb8ee1d96de651d14de30ad2169` |
+| `OpenReelJP-0.3.8-source.zip` | 367,277 | `e469d47dfbf8d4981c9a27904b5b966d2d856304ef093c1c3906613896f67b8f` |
 
 利用者の実アカウントと元動画を開発環境から操作できていないため、その動画が最後まで完了した確認は未完了です。503で直ちに停止していたアプリ側の欠陥を修正したことと、Google側の可用性が回復したことは区別します。
 
