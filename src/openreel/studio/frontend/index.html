@@ -152,7 +152,7 @@
         <section id="jobView" hidden aria-labelledby="jobTitle">
           <div class="page-heading job-heading"><div class="heading-main"><p class="eyebrow">作業の確認</p><h1 id="jobTitle">作業を読み込んでいます…</h1><div class="job-meta"><span class="badge" id="jobBadge"></span><span id="jobMediaMeta"></span><span id="jobUpdated"></span></div></div><div class="job-actions"><button class="btn small hidden" id="resumeJob"><svg aria-hidden="true" focusable="false" class="icon"><use href="#i-play"/></svg>続きから再開</button><button class="btn small hidden" id="cancelJob"><svg aria-hidden="true" focusable="false" class="icon"><use href="#i-pause"/></svg>中断する</button><a class="btn small hidden" id="downloadReport" download><svg aria-hidden="true" focusable="false" class="icon"><use href="#i-file"/></svg>分析結果</a></div></div>
           <div class="job-notices" id="jobNotices" aria-live="polite"></div>
-          <details class="job-error-details hidden" id="jobErrorDetails"><summary>エラーの詳細を確認</summary><p class="hint">問い合わせるときは、この情報をコピーして共有できます。</p><pre id="jobErrorDiagnostic" tabindex="0" aria-label="共有用のエラー情報"></pre><div class="row"><button type="button" class="btn small" id="copyErrorDetails">エラー情報をコピー</button><span class="hint" id="copyErrorStatus" role="status"></span></div></details>
+          <details class="job-error-details hidden" id="jobErrorDetails"><summary>エラーの詳細を確認</summary><p class="hint">実際に起きたエラーの記録です。再開した後も確認・コピーできます。</p><pre id="jobErrorDiagnostic" tabindex="0" aria-label="共有用のエラー情報"></pre><div class="row"><button type="button" class="btn small" id="copyErrorDetails">エラー情報をコピー</button><span class="hint" id="copyErrorStatus" role="status"></span></div></details>
           <div class="notice error hidden" id="jobActionError" role="alert" style="margin-bottom:18px"></div>
           <details class="panel panel-body hidden resume-options" id="resumeOptions" style="margin-bottom:18px" aria-label="再開時の設定"><summary>再開時の設定</summary>
             <div class="row between"><div class="grow"><strong style="font-size:12px">再開時のAI依頼回数</strong><p class="hint" id="resumeUsage">保存済みの分析結果を使って再開します。</p></div><div class="field" style="width:110px"><label class="sr-only" for="resumeBudget">AIへの依頼回数の上限</label><input id="resumeBudget" type="number" min="1" max="200" step="1" value="80" aria-describedby="resumeUsage"><span class="hint">上限 200 回</span></div></div>
@@ -175,7 +175,7 @@
     const activeStatuses = new Set(['queued','downloading','analyzing','rendering']);
     const statusNames = {queued:'待機中',downloading:'動画を準備中',analyzing:'分析中',ready:'候補の確認待ち',rendering:'書き出し中',completed:'書き出し完了',cancelled:'中断済み',interrupted:'処理が中断しています',failed:'エラー'};
     const candidateNames = {accepted:'採用可',needs_review:'確認が必要',rejected:'見送り'};
-    const state = {system:null,jobs:[],job:null,jobId:null,sourceType:'file',file:null,fileUrl:null,uploadedSource:null,uploadController:null,submitting:false,connecting:false,polling:false,lastListAt:0,sidebarSignature:'',summarySignature:'',timelineSignature:'',drafts:new Map(),cardSignatures:new Map(),cardErrors:new Map(),pendingCandidates:new Set(),jobAction:false,modelTouched:false,provider:null,auth:null,authBusy:false,authUrl:'',authOutcome:'',loadingModels:false,modelLists:{},modelSelected:{},modelRecommended:{},modelAttempted:new Set(),modelSignature:'',lastSystemAt:0,lastAuthAt:0,mediaBusy:false,stopped:false,manualRangeTouched:false,resumeModelJobId:null,resumeModel:"",resumeModels:[],resumeModelsLoaded:false,resumeModelsLoading:false,resumeModelMessage:"",resumeModelSignature:"",keyEpoch:0,accountSignature:''};
+    const state = {system:null,jobs:[],job:null,jobId:null,sourceType:'file',file:null,fileUrl:null,uploadedSource:null,uploadController:null,submitting:false,connecting:false,polling:false,lastListAt:0,sidebarSignature:'',summarySignature:'',timelineSignature:'',drafts:new Map(),cardSignatures:new Map(),cardErrors:new Map(),pendingCandidates:new Set(),jobAction:false,modelTouched:false,provider:null,auth:null,authBusy:false,authUrl:'',authOutcome:'',loadingModels:false,modelLists:{},modelSelected:{},modelRecommended:{},modelAttempted:new Set(),modelSignature:'',lastSystemAt:0,lastAuthAt:0,mediaBusy:false,stopped:false,manualRangeTouched:false,resumeModelJobId:null,resumeModel:"",resumeModelBase:"",resumeModels:[],resumeModelsLoaded:false,resumeModelsLoading:false,resumeModelMessage:"",resumeModelSignature:"",keyEpoch:0,geminiRevision:null,accountSignature:''};
     let globalRetryAction = null;
     const jobPath = id => `/api/jobs/${encodeURIComponent(id)}`;
     const candidatesOf = job => Array.isArray(job?.report?.candidates) ? job.report.candidates : [];
@@ -190,7 +190,7 @@
     function dateText(value){if(!value)return '';const d=new Date(value);if(Number.isNaN(d.valueOf()))return '';return new Intl.DateTimeFormat('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(d);}
     function errorText(error){if(error?.name==='AbortError')return '取り込みを中断しました。選んだ動画はそのまま残っています。';return error?.message||String(error)||'処理に失敗しました。もう一度お試しください。';}
     function detailMessage(body,status){const detail=body?.detail??body?.error??body?.message;if(Array.isArray(detail))return detail.map(d=>typeof d==='string'?d:d.msg||JSON.stringify(d)).join('\n');if(detail&&typeof detail==='object')return detail.message||JSON.stringify(detail);return String(detail||`処理できませんでした（HTTP ${status}）。`);}
-    async function api(path,options={}){const headers={Accept:'application/json',...(options.headers||{})};let body=options.body;if(body&&!(body instanceof FormData)&&typeof body!=='string'){headers['Content-Type']='application/json';body=JSON.stringify(body);}let response;try{response=await fetch(path,{credentials:'same-origin',...options,body,headers});}catch(error){if(error.name==='AbortError')throw error;throw new Error('アプリに接続できません。OpenReelが起動しているか確認し、再試行してください。');}let data;const type=response.headers.get('content-type')||'';if(type.includes('application/json'))data=await response.json();else{const text=await response.text();data={message:text.length<1000?text:'サーバーから予期しない応答がありました。'};}if(!response.ok)throw new Error(detailMessage(data,response.status));return data;}
+    async function api(path,options={}){const headers={Accept:'application/json',...(options.headers||{})};let body=options.body;if(body&&!(body instanceof FormData)&&typeof body!=='string'){headers['Content-Type']='application/json';body=JSON.stringify(body);}let response;try{response=await fetch(path,{credentials:'same-origin',...options,body,headers});}catch(error){if(error.name==='AbortError')throw error;throw new Error('アプリに接続できません。OpenReelが起動しているか確認し、再試行してください。');}let data;const type=response.headers.get('content-type')||'';if(type.includes('application/json'))data=await response.json();else{const text=await response.text();data={message:text.length<1000?text:'サーバーから予期しない応答がありました。'};}if(!response.ok){const error=new Error(detailMessage(data,response.status));error.status=response.status;throw error;}return data;}
     function globalError(message,retry){$('globalNoticeText').textContent=message;$('globalNotice').classList.remove('hidden');globalRetryAction=retry||null;$('globalRetry').hidden=!retry;}
     function clearGlobalError(){$('globalNotice').classList.add('hidden');globalRetryAction=null;}
     function showMessage(id,message,kind='error'){const el=$(id);el.textContent=message;el.classList.remove('hidden','error','success');if(kind)el.classList.add(kind);}
@@ -204,7 +204,18 @@
       return state.system?.providers?.gemini||{configured:Boolean(state.system?.api_key_configured),model:state.system?.default_model};
     }
     function mediaReady(){return Boolean(state.system?.ffmpeg&&state.system?.ffprobe);}
+    function adoptGeminiRevision(revision){
+      if(typeof revision!=='string'||revision===state.geminiRevision)return false;
+      const changed=state.geminiRevision!==null;
+      state.geminiRevision=revision;state.keyEpoch++;
+      state.modelLists.gemini=[];state.modelSelected.gemini='';delete state.modelRecommended.gemini;state.modelAttempted.delete('gemini');state.modelSignature='';
+      state.resumeModels=[];state.resumeModelsLoaded=false;state.resumeModelSignature='';
+      if(state.job){state.resumeModel=state.job.settings?.model||'';state.resumeModelBase=state.resumeModel;}
+      state.resumeModelMessage=changed?'接続設定が変わりました。利用できるモデルを取り直してください。':'';
+      return true;
+    }
     function updateSystem(system){
+      const revised=adoptGeminiRevision(system.providers?.gemini?.connection_revision);
       state.system=system;state.lastSystemAt=Date.now();
       if(system.providers?.chatgpt&&!state.authBusy)adoptAuth(system.providers.chatgpt);
       const available=mediaReady(),setup=system.media_setup||{};
@@ -222,6 +233,8 @@
       $('mediaProgress').setAttribute('aria-valuenow',String(percent));$('mediaProgressFill').style.width=percent+'%';
       $('shutdownButton').hidden=!system.can_shutdown;
       updateConnection();updateFormAvailability();
+      if(state.job)updateRecovery(state.job);
+      if(revised&&state.provider==='gemini'&&providerStatus('gemini').configured&&!state.connecting&&!state.loadingModels)loadModels('gemini');
     }
     function updateFormAvailability(){
       const busy=state.submitting||state.stopped,available=mediaReady(),manual=state.provider==='manual';
@@ -361,7 +374,7 @@
       try{await api('/api/shutdown',{method:'POST'});state.stopped=true;pauseVideos();updateFormAvailability();globalError('アプリを終了しました。このタブを閉じてください。');}
       catch(error){globalError(errorText(error));$('shutdownButton').disabled=false;}
     }
-    async function refreshSystem(){const system=await api('/api/system');updateSystem(system);return system;}
+    async function refreshSystem(){const epoch=state.keyEpoch;const system=await api('/api/system');if(epoch!==state.keyEpoch)return state.system;updateSystem(system);return system;}
     async function refreshJobs(){const result=await api('/api/jobs');state.jobs=Array.isArray(result)?result:result.jobs||[];state.lastListAt=Date.now();renderSidebar();return state.jobs;}
     function renderSidebar(){const sorted=[...state.jobs].sort((a,b)=>String(b.updated_at||'').localeCompare(String(a.updated_at||'')));const signature=JSON.stringify([state.jobId,sorted.map(j=>[j.id,j.name,j.status,j.updated_at])]);if(signature===state.sidebarSignature)return;state.sidebarSignature=signature;$('jobList').innerHTML=sorted.length?sorted.map(j=>`<button type="button" class="job-item${j.id===state.jobId?' active':''}" data-job-id="${esc(j.id)}"${j.id===state.jobId?' aria-current="page"':''}><span class="job-item-title">${esc(j.name||'名称未設定の動画')}</span><span class="job-item-meta"><span class="dot" style="color:${j.status==='failed'?'var(--red)':isActive(j)?'var(--teal)':'#869b8e'}"></span>${esc(statusNames[j.status]||j.status)}<span style="margin-left:auto">${esc(dateText(j.updated_at))}</span></span></button>`).join(''):'<p class="side-empty">作業を始めると、ここに残ります。</p>';}
     function adoptJob(job){const i=state.jobs.findIndex(j=>j.id===job.id);if(i>=0)state.jobs[i]=job;else state.jobs.unshift(job);renderSidebar();if(job.id===state.jobId){state.job=job;updateJob(job);}}
@@ -382,6 +395,7 @@
       if(state.provider==='chatgpt'&&providerStatus().pending)throw new Error('公式ページでログインを完了するか、ログインをキャンセルしてから始めてください。');
       if(!manual&&!providerStatus().configured){$('connectionPanel').scrollIntoView({behavior:'smooth',block:'center'});if(state.provider==='gemini')$('apiKey').focus();throw new Error(state.provider==='gemini'?'Geminiのキーを設定してください。接続せず使う場合は「自分で区間を選ぶ」に切り替えられます。':'ChatGPTの公式ログインを完了してください。接続せず手動で使うこともできます。');}
       if(!manual&&!settings.model)throw new Error('使えるモデルを取得できていません。接続設定の「モデルを再取得」を押してください。');
+      if(state.provider==='gemini'&&!state.geminiRevision)throw new Error('接続状態を取得できていません。画面を更新してから始めてください。');
       if(!manual&&settings.detail_fps<settings.scan_fps)throw new Error('候補確認の細かさは、全体確認の細かさ以上にしてください。');
       if(!manual&&settings.overlap_seconds>=settings.window_seconds)throw new Error('分析区間の重複は、一度に分析する長さより短くしてください。');
       return settings;
@@ -408,7 +422,10 @@
       }catch(error){showMessage('newError',errorText(error));return;}
       setSubmitting(true);state.uploadController=new AbortController();
       try{
-        const payload={settings,...(manualSegments?{manual_segments:manualSegments}:{})};
+        // Capture the connection together with the selected model, before a
+        // potentially long local upload. A later key change must not silently
+        // submit that selection through the replacement connection.
+        const payload={settings,...(settings.provider==='gemini'?{connection_revision:state.geminiRevision}:{}),...(manualSegments?{manual_segments:manualSegments}:{})};
         if(state.sourceType==='file'){
           $('uploadProgressText').textContent='動画をこのPCに取り込んでいます…';
           if(!state.uploadedSource){const form=new FormData();form.append('file',state.file);state.uploadedSource=await api('/api/uploads',{method:'POST',body:form,signal:state.uploadController.signal});}
@@ -417,7 +434,7 @@
         if(state.uploadController.signal.aborted)throw new DOMException('Aborted','AbortError');
         $('uploadProgressText').textContent=manualSegments?'選んだ区間を準備しています…':'分析を開始しています…';$('cancelUpload').hidden=true;
         const job=await api('/api/jobs',{method:'POST',body:payload});adoptJob(job);await openJob(job.id);window.scrollTo({top:0,behavior:'smooth'});
-      }catch(error){showMessage('newError',errorText(error));}
+      }catch(error){if(error.status===409){try{await refreshSystem();}catch{}}showMessage('newError',errorText(error));}
       finally{state.uploadController=null;setSubmitting(false);$('cancelUpload').hidden=false;}
     }
 
@@ -428,25 +445,25 @@
       try{
         const result=await api('/api/connection',{method:'POST',body:{api_key:key}});
         $('apiKey').value='';$('apiKey').type='password';$('showKey').setAttribute('aria-label','APIキーを表示');$('showKey').title='APIキーを表示';
-        updateSystem({...state.system,api_key_configured:Boolean(result.configured),providers:{...state.system?.providers,gemini:{configured:Boolean(result.configured),model:result.model}}});
-        state.modelLists.gemini=[];state.modelSelected.gemini='';state.modelAttempted.delete('gemini');state.keyEpoch++;state.resumeModels=[];state.resumeModelsLoaded=false;state.resumeModelSignature='';
+        updateSystem({...state.system,api_key_configured:Boolean(result.configured),providers:{...state.system?.providers,gemini:{configured:Boolean(result.configured),model:result.model,connection_revision:result.connection_revision}}});
         if(result.configured)await loadModels('gemini');else showMessage('connectionMessage','キーが設定されませんでした。内容を確認してください。');
       }catch(error){showMessage('connectionMessage',errorText(error));}
       finally{state.connecting=false;updateConnection();updateFormAvailability();}
     }
     async function disconnectGemini(){
       if(state.connecting)return;state.connecting=true;updateConnection();
-      try{await api('/api/connection',{method:'DELETE'});state.modelLists.gemini=[];state.modelSelected.gemini='';state.modelAttempted.delete('gemini');state.keyEpoch++;state.resumeModels=[];state.resumeModelsLoaded=false;state.resumeModelSignature='';await refreshSystem();showMessage('connectionMessage','Geminiのキーを解除しました。','');}
+      try{const result=await api('/api/connection',{method:'DELETE'});updateSystem({...state.system,api_key_configured:false,providers:{...state.system?.providers,gemini:{configured:false,connection_revision:result.connection_revision}}});await refreshSystem();showMessage('connectionMessage','Geminiのキーを解除しました。','');}
       catch(error){showMessage('connectionMessage',errorText(error));}
       finally{state.connecting=false;updateConnection();}
     }
 
     async function loadModels(provider=state.provider){
       if(!['chatgpt','gemini'].includes(provider)||state.loadingModels||!providerStatus(provider).configured)return;
-      const epoch=state.keyEpoch;state.loadingModels=true;state.modelAttempted.add(provider);updateConnection();updateFormAvailability();
+      const epoch=state.keyEpoch,revision=state.geminiRevision;state.loadingModels=true;state.modelAttempted.add(provider);updateConnection();updateFormAvailability();
       try{
         const result=await api(`/api/models?provider=${encodeURIComponent(provider)}`);
         if(provider==='gemini'&&epoch!==state.keyEpoch)return;
+        if(provider==='gemini'&&result.connection_revision!==revision){await refreshSystem();return;}
         const models=(result.models||[]).map(m=>typeof m==='string'?{id:m,name:m}:{id:m.id||m.name,name:m.name||m.id}).filter(m=>m.id);
         if(!models.length)throw new Error('利用できるモデルが見つかりませんでした。接続と利用条件を確認して再取得してください。');
         state.modelLists[provider]=models;
@@ -454,7 +471,7 @@
         state.modelRecommended[provider]=recommended;
         if(!models.some(m=>m.id===state.modelSelected[provider]))state.modelSelected[provider]=recommended;
         if(state.provider===provider)showMessage('connectionMessage','モデル一覧を取得し、おすすめを選びました。動画の送信・分析は、開始後に確認します。','success');
-      }catch(error){if(state.provider===provider)showMessage('connectionMessage',errorText(error));}
+      }catch(error){if(error.status===409){try{await refreshSystem();}catch{}}if(state.provider===provider)showMessage('connectionMessage',errorText(error));}
       finally{state.loadingModels=false;state.modelSignature='';updateConnection();updateFormAvailability();if(state.provider!=='manual'&&providerStatus().configured&&!state.modelAttempted.has(state.provider))loadModels(state.provider);}
     }
     function jobErrorText(job){
@@ -464,17 +481,29 @@
       return text;
     }
     function errorDiagnosticText(job){
-      const details=job?.error_details;
-      if(!job?.error||!details||typeof details!=='object'||Array.isArray(details))return '';
-      const labels=[['stage','停止した工程'],['provider','接続先'],['operation_label','処理'],['operation','処理コード'],['code','エラーコード'],['http_status','HTTP状態'],['provider_status','Googleの状態'],['provider_reason','Googleの理由'],['exception_type','エラーの種類'],['model','モデル'],['sdk_version','接続ライブラリ'],['api_version','API版'],['resource_kind','見つからない対象'],['model_check','モデルの確認'],['file_check','動画の確認'],['model_available','モデルを取得できたか'],['file_available','動画を取得できたか'],['finish_reason','回答の終了理由']];
-      const recordedVersion=typeof details.app_version==='string'&&details.app_version?details.app_version.slice(0,200):'記録なし';
-      const lines=[`エラー発生時のアプリ版: ${recordedVersion}`];
-      for(const [key,label] of labels){const value=details[key];if((typeof value==='string'&&value)||(typeof value==='number'&&Number.isFinite(value))||typeof value==='boolean')lines.push(`${label}: ${String(value).slice(0,1600)}`);}
-      return lines.length?`OpenReel JP ${state.system?.version||''}\n${lines.join('\n')}`:'';
+      if(!job)return '';
+      const records=Array.isArray(job.error_history)?job.error_history.filter(item=>item&&typeof item==='object'&&!Array.isArray(item)).slice(0,20):[];
+      // Current failures are already archived by the backend. Older jobs may
+      // have only error/error_details; include them without duplicating a
+      // current history entry or inventing its date/application version.
+      if(job.error&&!records.some(item=>item.id&&item.id===job.error_record_id))records.push({message:job.error,details:job.error_details});
+      if(!records.length)return '';
+      const labels=[['stage','停止した工程'],['provider','接続先'],['operation_label','処理'],['operation','処理コード'],['code','エラーコード'],['http_status','HTTP状態'],['provider_status','Googleの状態'],['provider_reason','Googleの理由'],['exception_type','エラーの種類'],['model','モデル'],['sdk_version','接続ライブラリ'],['api_version','API版'],['resource_kind','見つからない対象'],['model_check','モデルの確認'],['file_check','動画の確認'],['model_available','モデルを取得できたか'],['file_available','動画を取得できたか'],['file_state','送信した動画の状態'],['file_error_code','動画処理のエラー番号'],['response_issue','応答の問題'],['block_reason','入力が拒否された理由'],['finish_reason','回答の終了理由']];
+      const entries=records.map((record,index)=>{
+        const details=record.details&&typeof record.details==='object'&&!Array.isArray(record.details)?record.details:{};
+        const recordedVersion=typeof details.app_version==='string'&&details.app_version?details.app_version.slice(0,200):'記録なし';
+        const lines=[`【エラー記録 ${index+1}/${records.length}】`,`発生日時: ${typeof record.occurred_at==='string'?record.occurred_at.slice(0,200):'記録なし'}`,`エラー発生時のアプリ版: ${recordedVersion}`];
+        if(typeof record.recorded_at==='string')lines.push(`記録保存日時: ${record.recorded_at.slice(0,200)}`);
+        if(typeof record.message==='string')lines.push(`内容: ${record.message.slice(0,1600)}`);
+        for(const [key,label] of labels){const value=details[key];if((typeof value==='string'&&value)||(typeof value==='number'&&Number.isFinite(value))||typeof value==='boolean')lines.push(`${label}: ${String(value).slice(0,1600)}`);}
+        return lines.join('\n');
+      });
+      return `OpenReel JP ${state.system?.version||''}\n${entries.join('\n\n')}`;
     }
     function updateErrorDetails(job){
       const text=errorDiagnosticText(job),panel=$('jobErrorDetails'),output=$('jobErrorDiagnostic');
       panel.classList.toggle('hidden',!text);
+      panel.querySelector('summary').textContent=job?.error?'エラーの詳細を確認':'保存済みのエラーを確認';
       if(output.textContent!==text){output.textContent=text;$('copyErrorStatus').textContent='';}
       if(!text)panel.open=false;
     }
@@ -493,8 +522,13 @@
       const options=$('resumeOptions');
       if(canResume&&options.dataset.openedJob!==job.id){options.open=true;options.dataset.openedJob=job.id;}
       if(!canResume)delete options.dataset.openedJob;
-      if(state.resumeModelJobId!==job.id){state.resumeModelJobId=job.id;state.resumeModel=job.settings?.model||'';state.resumeModelSignature='';state.resumeModelMessage='';}
-      const current=job.settings?.model||'',models=state.resumeModels,selected=state.resumeModel;
+      const current=job.settings?.model||'';
+      if(state.resumeModelJobId!==job.id){state.resumeModelJobId=job.id;state.resumeModel=current;state.resumeModelBase=current;state.resumeModelSignature='';state.resumeModelMessage='';}
+      else if(state.resumeModelBase!==current){
+        if(state.resumeModel!==current)state.resumeModelMessage='保存されたモデルが変わったため、現在の設定に更新しました。変更する場合は選び直してください。';
+        state.resumeModel=current;state.resumeModelBase=current;state.resumeModelSignature='';
+      }
+      const models=state.resumeModels,selected=state.resumeModel;
       const signature=JSON.stringify([job.id,current,models,selected,state.resumeModelsLoaded]);
       if(signature!==state.resumeModelSignature){
         state.resumeModelSignature=signature;
@@ -513,14 +547,15 @@
     }
     async function loadResumeModels(){
       if(state.resumeModelsLoading||!state.job)return;
-      const id=state.job.id,epoch=state.keyEpoch;state.resumeModelsLoading=true;state.resumeModelMessage='';updateRecovery(state.job);
+      const id=state.job.id,epoch=state.keyEpoch,revision=state.geminiRevision;state.resumeModelsLoading=true;state.resumeModelMessage='';updateRecovery(state.job);
       try{
         const result=await api('/api/models?provider=gemini');
         if(epoch!==state.keyEpoch)return;
+        if(result.connection_revision!==revision){await refreshSystem();return;}
         state.resumeModels=(result.models||[]).map(item=>typeof item==='string'?{id:item,name:item}:item).filter(item=>item.id);
         state.resumeModelsLoaded=true;state.resumeModelSignature='';
         if(state.jobId===id)state.resumeModelMessage=state.resumeModels.length?(state.resumeModels.some(item=>item.id===state.resumeModel)?'利用できるモデルを取得しました。モデルは自動では変更していません。':'今のモデルは利用一覧に表示されません。利用できるモデルを選んで、この作業を再開できます。'):'この接続で動画分析に使えるモデルが見つかりませんでした。';
-      }catch(error){if(state.jobId===id)state.resumeModelMessage=errorText(error);}
+      }catch(error){if(error.status===409){try{await refreshSystem();}catch{}}if(state.jobId===id)state.resumeModelMessage=errorText(error);}
       finally{state.resumeModelsLoading=false;if(state.job)updateRecovery(state.job);}
     }
     function updateJob(job){const manual=job.settings?.provider==='manual';$('summaryHeading').textContent=manual?'切り抜きの指定':'動画の主題';$('candidateHeading').textContent=manual?'切り抜く区間':'切り抜き候補';$('downloadReport').innerHTML=`${icon('file')}${manual?'編集の記録':'分析結果'}`;$('jobTitle').textContent=job.name||'名称未設定の動画';document.title=`${job.name||'作業'} — OpenReel JP`;$('topbarCurrent').textContent='／ 作業を確認';$('jobBadge').textContent=statusNames[job.status]||job.status;$('jobBadge').className=`badge ${badgeClass(job.status)}`;const media=job.media;const duration=durationOf(job);$('jobMediaMeta').textContent=media?`${formatTime(duration)}${media.width&&media.height?' · '+media.width+' × '+media.height:''}${media.has_audio===false?' · 音声なし':''}`:'';$('jobUpdated').textContent=job.updated_at?`更新 ${dateText(job.updated_at)}`:'';const active=isActive(job);$('cancelJob').classList.toggle('hidden',!active);$('cancelJob').disabled=state.jobAction;$('resumeJob').classList.toggle('hidden',!['cancelled','interrupted','failed'].includes(job.status));$('resumeJob').disabled=state.jobAction;const canResume=['cancelled','interrupted','failed'].includes(job.status);$('resumeOptions').classList.toggle('hidden',!canResume||manual);if($('resumeBudget').dataset.jobId!==job.id){$('resumeBudget').value=job.settings?.max_model_calls||80;$('resumeBudget').dataset.jobId=job.id;}$('resumeBudget').disabled=state.jobAction;$('resumeUsage').textContent=`現在の上限 ${job.settings?.max_model_calls||80} 回。上限で止まった場合は増やせます。追加のAPI利用が発生します。`;$('downloadReport').classList.toggle('hidden',!job.report);$('downloadReport').href=`${jobPath(job.id)}/report`;$('downloadReport').download=`${job.id}-analysis.json`;$('jobSpinner').classList.toggle('hidden',!active);$('jobStage').textContent=(job.status==='failed'?'停止した工程：':'')+(typeof job.stage==='string'&&job.stage?job.stage:statusNames[job.status]||job.status);const pct=Math.round(Math.max(0,Math.min(1,finite(job.progress)))*100);$('jobPercent').textContent=active?`${pct}%`:'';$('jobProgress').setAttribute('aria-valuenow',String(pct));$('jobProgressFill').style.width=`${pct}%`;let step=['queued','downloading'].includes(job.status)?0:job.status==='analyzing'?1:job.status==='rendering'||job.status==='completed'?3:job.report?2:1;document.querySelectorAll('[data-step]').forEach(el=>{const n=Number(el.dataset.step);el.innerHTML=`<i class="step-dot"></i>${(manual?['動画の準備','区間の確認','区間の調整','書き出し']:['動画の準備','内容の分析','候補を確認','書き出し'])[n]}`;el.classList.toggle('active',n===step);el.classList.toggle('done',n<step);});$('jobFootnote').textContent=active?'この画面を閉じても、起動中のアプリで処理は続きます。':['cancelled','interrupted','failed'].includes(job.status)?'保存済みの分析結果を使って、続きから再開できます。':job.status==='completed'?'書き出した動画は各候補から再生・保存できます。':'内容を確認して、書き出したい候補を選んでください。';const notices=[];if(job.error)notices.push({text:jobErrorText(job),kind:'error'});if(job.status==='interrupted')notices.push({text:'前回の処理が途中で止まっています。「続きから再開」で保存済みの結果を引き継げます。',kind:''});if(job.status==='cancelled')notices.push({text:'処理を中断しました。候補と分析済みの部分は保存されています。',kind:''});const warnings=[...new Set([...(job.warnings||[]),...(job.report?.warnings||[])].map(x=>typeof x==='string'?x:JSON.stringify(x)))];warnings.forEach(text=>notices.push({text,kind:''}));$('jobNotices').innerHTML=notices.map(n=>`<div class="notice ${n.kind}"><div class="row">${icon(n.kind==='error'?'alert':'info')}<p>${esc(n.text)}</p></div></div>`).join('');updateErrorDetails(job);if(media||duration){const url=`${jobPath(job.id)}/source`;if($('sourceVideo').dataset.jobId!==job.id||$('sourceVideo').getAttribute('src')!==url){$('sourceVideo').dataset.jobId=job.id;$('sourceVideo').src=url;}$('sourceVideo').hidden=false;$('sourcePlaceholder').hidden=true;$('sourceTimeline').setAttribute('aria-valuemax',String(duration));}else{$('sourceVideo').hidden=true;$('sourcePlaceholder').hidden=false;$('sourcePlaceholderText').textContent=active?'元の動画を準備しています':'元動画の準備が完了していません';}$('sourceDuration').textContent=duration?formatTime(duration):'—';$('sourceCaption').textContent='元の動画';renderSummary(job);renderCandidates(job);renderTimeline(job);updateRenderTray(job);updateRecovery(job);}
@@ -538,7 +573,26 @@
     function markDraft(card){if(!state.job)return;const key=draftKey(state.job.id,card.dataset.candidateId);state.drafts.set(key,collectDraft(card));const summary=card.querySelector('[data-detail=edit]>summary');if(!summary.querySelector('.dirty-label')){const span=document.createElement('span');span.className='dirty-label';span.textContent='未保存';summary.insertBefore(span,summary.querySelector('.chevron'));}}
     async function patchCandidate(cid,payload,clearDraft=false){if(!state.jobId)return;const jobId=state.jobId,key=draftKey(jobId,cid);if(state.pendingCandidates.has(key))return;state.pendingCandidates.add(key);const card=Array.from($('candidates').children).find(el=>el.dataset.candidateId===String(cid));if(card)card.classList.add('request-pending');updateRenderTray(state.job);try{const job=await api(`${jobPath(jobId)}/candidates/${encodeURIComponent(cid)}`,{method:'PATCH',body:payload});state.cardErrors.delete(key);if(clearDraft)state.drafts.delete(key);state.cardSignatures.delete(String(cid));state.pendingCandidates.delete(key);adoptJob(job);}catch(error){state.cardErrors.set(key,errorText(error));state.pendingCandidates.delete(key);state.cardSignatures.delete(String(cid));if(state.jobId===jobId){renderCandidates(state.job);if(card){let notice=card.querySelector('.card-error');if(!notice){notice=document.createElement('div');notice.className='notice error card-error';notice.setAttribute('role','alert');card.appendChild(notice);}notice.textContent=errorText(error);}}}finally{state.pendingCandidates.delete(key);if(card)card.classList.remove('request-pending');if(state.job)updateRenderTray(state.job);}}
     async function saveCandidate(event){const form=event.target.closest('[data-edit-form]');if(!form)return;event.preventDefault();const card=form.closest('[data-candidate-id]'),cid=card.dataset.candidateId;const draft=collectDraft(card);state.drafts.set(draftKey(state.jobId,cid),draft);try{const title=draft.title.trim();if(!title)throw new Error('動画の名前を入力してください。');let segments=draft.segments.map((s,i)=>{const start=parseTime(s.start),end=parseTime(s.end);if(end<=start)throw new Error(`区間 ${i+1} の終了時刻は、開始より後にしてください。`);const duration=durationOf(state.job);if(duration&&end>duration+.02)throw new Error(`区間 ${i+1} の終了が元動画の長さを超えています。`);return{start,end};});if(!segments.length)throw new Error('少なくとも1つの区間を指定してください。');const original=candidatesOf(state.job).find(c=>String(c.id)===cid)?.segments||[];if(original.length===segments.length&&segments.every((s,i)=>Math.abs(s.start-original[i].start)<0.0006&&Math.abs(s.end-original[i].end)<0.0006))segments=original.map(s=>({start:s.start,end:s.end}));const total=segments.reduce((n,s)=>n+s.end-s.start,0);const min=finite(state.job.settings?.min_seconds||1),max=finite(state.job.settings?.max_seconds||180);if(total<min||total>max)throw new Error(`切り抜きの合計は ${min}〜${max} 秒にしてください。`);if(segments.some((s,i)=>i>0&&segments[i-1].end>s.start))throw new Error('区間は元動画の順番で、重ならないように指定してください。');await patchCandidate(cid,{title,segments,selected:false},true);}catch(error){const key=draftKey(state.jobId,cid);state.cardErrors.set(key,errorText(error));let notice=card.querySelector('.card-error');if(!notice){notice=document.createElement('div');notice.className='notice error card-error';notice.setAttribute('role','alert');card.appendChild(notice);}notice.textContent=errorText(error);}}
-    async function jobAction(action,body){if(!state.jobId||state.jobAction)return;const id=state.jobId;state.jobAction=true;$('jobActionError').classList.add('hidden');updateJob(state.job);try{const job=await api(`${jobPath(id)}/${action}`,{method:'POST',...(body?{body}:{})});adoptJob(job);}catch(error){if(state.jobId===id)showMessage('jobActionError',errorText(error));}finally{state.jobAction=false;if(state.job)updateJob(state.job);}}
+    async function jobAction(action,body){
+      if(!state.jobId||!state.job||state.jobAction)return;
+      const id=state.jobId;
+      let payload=body;
+      if(['resume','render'].includes(action)){
+        payload={...(body||{}),expected_model:state.job.settings?.model};
+        const usesAI=(action==='resume'&&(state.job.resume_action||'analyze')==='analyze')||Boolean(state.job.settings?.review_export);
+        if(usesAI&&(state.job.settings?.provider||'gemini')==='gemini'){
+          if(!state.geminiRevision){showMessage('jobActionError','接続状態を取得できていません。画面を更新してから操作してください。');return;}
+          payload.connection_revision=state.geminiRevision;
+        }
+      }
+      state.jobAction=true;$('jobActionError').classList.add('hidden');updateJob(state.job);
+      try{const job=await api(`${jobPath(id)}/${action}`,{method:'POST',...(payload?{body:payload}:{})});adoptJob(job);}
+      catch(error){
+        if(error.status===409)await Promise.allSettled([refreshSystem(),api(jobPath(id)).then(adoptJob)]);
+        if(state.jobId===id)showMessage('jobActionError',errorText(error));
+      }
+      finally{state.jobAction=false;if(state.job)updateJob(state.job);}
+    }
     async function selectAccepted(){if(!state.job||state.jobAction)return;const list=candidatesOf(state.job).filter(c=>c.status==='accepted'&&!c.selected);for(const c of list)await patchCandidate(c.id,{selected:true});}
 
     async function poll(){

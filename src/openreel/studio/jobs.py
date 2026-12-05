@@ -20,6 +20,7 @@ from openreel.studio.runtime import configure_media_path, download_command
 from openreel.studio.store import ACTIVE_STATUSES, JobStore, now
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}
+ERROR_HISTORY_LIMIT = 20
 
 
 def source_path(value: str) -> Path:
@@ -135,7 +136,68 @@ class JobManager:
         for field in ("model_available", "file_available"):
             if type(diagnostic.get(field)) is bool:
                 details[field] = diagnostic[field]
+        for field, allowed in (
+            ("file_state", {"STATE_UNSPECIFIED", "PROCESSING", "ACTIVE", "FAILED", "UNKNOWN"}),
+            ("response_issue", {"empty", "invalid_json", "incomplete", "blocked"}),
+            ("block_reason", {
+                "SAFETY", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY",
+                "MODEL_ARMOR", "JAILBREAK", "UNKNOWN",
+            }),
+        ):
+            value = diagnostic.get(field)
+            if isinstance(value, str) and value in allowed:
+                details[field] = value
+        file_error_code = diagnostic.get("file_error_code")
+        if type(file_error_code) is int and 0 <= file_error_code <= 16:
+            details["file_error_code"] = file_error_code
         return details or None
+
+    def _remember_error(self, job: dict, *, occurred_at: str | None = None) -> None:
+        """Keep a bounded, credential-free record before clearing a failure.
+
+        The first failure and the latest failures survive retries and restarts.
+        Old jobs have no exact failure timestamp or application version; do not
+        label those records as failures produced by the current application.
+        The enclosing store.save writes this history atomically with the job.
+        """
+        if not job.get("error"):
+            return
+        history = job.get("error_history")
+        history = [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
+        recorded_id = job.get("error_record_id")
+        if recorded_id and any(item.get("id") == recorded_id for item in history):
+            return
+        details = self.safe_error_details(job.get("error_details")) or {}
+        original_details = job.get("error_details")
+        stage = original_details.get("stage") if isinstance(original_details, dict) else None
+        if not isinstance(stage, str) or not stage:
+            stage = job.get("stage") or "停止した工程の記録なし"
+        details["stage"] = self.safe_error(ValueError(stage))
+        settings = job.get("settings")
+        if isinstance(settings, dict):
+            for field, value in (self.safe_error_details({
+                "provider": settings.get("provider"), "model": settings.get("model"),
+            }) or {}).items():
+                details.setdefault(field, value)
+        record = {
+            "id": uuid.uuid4().hex,
+            "occurred_at": occurred_at,
+            "recorded_at": now(),
+            "message": self.safe_error(ValueError(job["error"])),
+            "details": details,
+            "action": job.get("resume_action") if job.get("resume_action") in {"analyze", "render", "manual"} else None,
+        }
+        history.append(record)
+        if len(history) > ERROR_HISTORY_LIMIT:
+            history = [history[0], *history[-(ERROR_HISTORY_LIMIT - 1):]]
+        job["error_history"] = history
+        job["error_record_id"] = record["id"]
+
+    def _clear_error(self, job: dict) -> None:
+        self._remember_error(job)
+        job["error"] = None
+        job["error_details"] = None
+        job["error_record_id"] = None
 
     def require_key(self) -> None:
         if not self.api_key:
@@ -212,6 +274,8 @@ class JobManager:
             "warnings": [],
             "error": None,
             "error_details": None,
+            "error_history": [],
+            "error_record_id": None,
             "model_history": [],
             "analysis_model": None,
             "created_at": now(),
@@ -298,8 +362,7 @@ class JobManager:
         job = self.store.get(job_id)
         try:
             async with self.gate:
-                job["error"] = None
-                job["error_details"] = None
+                self._clear_error(job)
                 settings = StudioSettings.model_validate(job["settings"])
                 if action == "analyze" or settings.review_export:
                     await self.check_connection(settings)
@@ -379,6 +442,7 @@ class JobManager:
             job["error"] = self.safe_error(error)
             job["error_details"] = self.safe_error_details(getattr(error, "diagnostic", None)) or {}
             job["error_details"].update(stage=job["stage"], app_version=__version__)
+            self._remember_error(job, occurred_at=now())
             self.store.save(job)
 
     async def _render(self, job: dict, source: Path, settings: StudioSettings, work: Path) -> None:
@@ -491,14 +555,13 @@ class JobManager:
                 if isinstance(review, dict) and review.get("status") not in (None, "not_run"):
                     review.setdefault("model", previous.model)
                     review.setdefault("provider", previous.provider)
+        self._clear_error(job)
         job["settings"] = settings.model_dump(mode="json")
         job["status"] = "queued"
         job["stage"] = (
             "選んだモデルで内容を確認し直します" if settings.model != previous.model and action == "analyze"
             else "保存済みの工程から再開します"
         )
-        job["error"] = None
-        job["error_details"] = None
         self.store.save(job)
         self.tasks[job_id] = asyncio.create_task(self._run(job_id, action))
         return job
@@ -513,6 +576,11 @@ class JobManager:
                 await task
             except asyncio.CancelledError:
                 pass
+            if job["status"] == "failed":
+                # The provider may already have failed when cancellation
+                # interrupts diagnostic reads or cleanup. Keep the failure's
+                # original stage and saved record instead of a stop message.
+                return job
         elif job["status"] in ACTIVE_STATUSES:
             job["status"] = "cancelled"
         else:
@@ -545,12 +613,11 @@ class JobManager:
                         + ["要確認の候補を利用者が選択して書き出しました。自動採用ではありません。 "]
                     )
                 )
+        self._clear_error(job)
         job["resume_action"] = "render"
         job["render_candidate_ids"] = ids
         job["status"] = "queued"
         job["stage"] = "書き出しを待っています"
-        job["error"] = None
-        job["error_details"] = None
         self.store.save(job)
         self.tasks[job_id] = asyncio.create_task(self._run(job_id, "render"))
         return job
@@ -608,7 +675,8 @@ class JobManager:
             if not task.done():
                 job = self.store.get(job_id)
                 job["status"] = "interrupted"
-                job["stage"] = "アプリの終了で中断しました。再開できます。"
+                # Status explains the shutdown. Preserve the last operation so
+                # a failure already received during cleanup keeps its context.
                 self.store.save(job)
                 task.cancel()
                 pending.append(task)

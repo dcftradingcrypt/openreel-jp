@@ -40,6 +40,15 @@ _EXCEPTION_NAMES = {
     "FileNotFoundError", "PermissionError", "OSError", "ValueError", "ValidationError",
     "TypeError", "AttributeError", "RuntimeError", "ImportError", "ModuleNotFoundError",
 }
+_FILE_STATES = {"STATE_UNSPECIFIED", "PROCESSING", "ACTIVE", "FAILED"}
+_FINISH_REASONS = {
+    "FINISH_REASON_UNSPECIFIED", "STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "LANGUAGE", "OTHER",
+    "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT", "IMAGE_OTHER", "NO_IMAGE", "IMAGE_RECITATION", "UNEXPECTED_TOOL_CALL",
+    "TOO_MANY_TOOL_CALLS", "MISSING_THOUGHT_SIGNATURE", "MALFORMED_RESPONSE", "ESCALATION",
+    "PUP_LIMITED_DISABLED", "CONTINUATION", "MODEL_ARMOR",
+}
+_BLOCK_REASONS = {"SAFETY", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "MODEL_ARMOR", "JAILBREAK"}
 
 
 def _chain_names(error: BaseException) -> set[str]:
@@ -95,10 +104,10 @@ def gemini_resource_kind(error: BaseException, *, operation: str) -> str:
     """Classify a 404 using known fields; never copy resource names or text."""
     if gemini_http_status(error) != 404:
         return "unknown"
-    if operation in {"model_check", "models"}:
-        return "model"
-    if operation == "processing":
-        return "file"
+    if operation == "upload":
+        # An upload session has not produced a File reference yet and does not
+        # send a model ID. Do not prescribe a model switch or a missing file.
+        return "unknown"
     kinds: set[str] = set()
     payload = getattr(error, "details", None)
     if isinstance(payload, dict):
@@ -124,6 +133,65 @@ def gemini_resource_kind(error: BaseException, *, operation: str) -> str:
         if re.search(r"\b(?:file\b|files/)[^\n]{0,250}" + missing, hint):
             kinds.add("file")
     return next(iter(kinds)) if len(kinds) == 1 else "unknown"
+
+
+def _base_diagnostic(*, operation: str, model: str, code: str, retryable: bool = False) -> dict[str, Any]:
+    """Build safe common fields for both HTTP errors and unsuccessful results."""
+    operation = operation if operation in GEMINI_OPERATIONS else "unknown"
+    try:
+        sdk_version = metadata.version("google-genai")
+    except metadata.PackageNotFoundError:
+        sdk_version = "unknown"
+    if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", sdk_version):
+        sdk_version = "unknown"
+    return {
+        "provider": "gemini",
+        "operation": operation,
+        "operation_label": GEMINI_OPERATIONS[operation],
+        "code": code,
+        "http_status": None,
+        "model": model if re.fullmatch(r"(?:models/)?gemini-[A-Za-z0-9._-]{1,100}", model) else "unknown",
+        "sdk_version": sdk_version,
+        "retryable": retryable,
+        "api_version": GEMINI_API_VERSION,
+        "resource_kind": "unknown",
+        "model_check": "not_applicable",
+        "file_check": "not_applicable",
+    }
+
+
+def gemini_result_diagnostic(
+    *, operation: str, model: str, code: str, retryable: bool = False,
+    uploaded: Any = None, response_issue: str | None = None,
+    finish_reason: Any = None, block_reason: Any = None,
+) -> dict[str, Any]:
+    """Record a real unsuccessful result without inventing an HTTP exception.
+
+    File.error.code is a google.rpc.Code (0..16), not an HTTP status. Provider
+    messages, details, file names, URIs and response text are never retained.
+    """
+    diagnostic = _base_diagnostic(operation=operation, model=model, code=code, retryable=retryable)
+    if uploaded is not None:
+        state = getattr(uploaded, "state", None)
+        state = getattr(state, "value", state)
+        diagnostic["file_state"] = state if isinstance(state, str) and state in _FILE_STATES else "UNKNOWN"
+        error = getattr(uploaded, "error", None)
+        file_code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
+        if type(file_code) is int and 0 <= file_code <= 16:
+            diagnostic["file_error_code"] = file_code
+    if response_issue in {"empty", "invalid_json", "incomplete", "blocked"}:
+        diagnostic["response_issue"] = response_issue
+    if finish_reason is not None:
+        finish_reason = getattr(finish_reason, "value", finish_reason)
+        diagnostic["finish_reason"] = (
+            finish_reason if isinstance(finish_reason, str) and finish_reason in _FINISH_REASONS else "UNKNOWN"
+        )
+    if block_reason is not None:
+        block_reason = getattr(block_reason, "value", block_reason)
+        diagnostic["block_reason"] = (
+            block_reason if isinstance(block_reason, str) and block_reason in _BLOCK_REASONS else "UNKNOWN"
+        )
+    return diagnostic
 
 
 def describe_gemini_error(
@@ -177,9 +245,16 @@ def describe_gemini_error(
         )
         retryable = True
     elif status_code == 404:
-        if operation == "models":
+        if operation == "upload":
+            code = "GEMINI_UPLOAD_NOT_FOUND"
+            resource_kind = "unknown"
+            message = (
+                "Geminiへの動画送信中にHTTP 404が返り、送信を完了できませんでした。"
+                "途中結果は保存されています。この作業から再開すると、必要な区間を送り直します。"
+            )
+        elif operation == "models":
             code = "GEMINI_MODEL_CATALOG_NOT_FOUND"
-            message = "Geminiのモデル一覧が見つかりません（HTTP 404）。アプリを最新版に更新してから再取得してください。"
+            message = "Geminiのモデル一覧の取得先からHTTP 404が返り、一覧を取得できませんでした。"
         elif resource_kind == "model":
             code = "GEMINI_MODEL_NOT_FOUND"
             message = (
@@ -190,11 +265,25 @@ def describe_gemini_error(
             code = "GEMINI_FILE_NOT_FOUND"
             message = "Geminiに送った一時動画が見つかりません。続きから再開すると、必要な動画区間を送り直します。"
             retryable = True
+        elif operation == "model_check":
+            code = "GEMINI_MODEL_LOOKUP_FAILED"
+            message = (
+                "Geminiのモデル情報の取得でHTTP 404が返り、解析を開始できませんでした。"
+                "モデルが利用できないのか、取得先の問題なのかは特定できていません。"
+                "元動画と途中結果は保存されています。"
+            )
+        elif operation == "processing":
+            code = "GEMINI_FILE_LOOKUP_FAILED"
+            message = (
+                "Geminiに送信済みの動画情報の取得でHTTP 404が返りました。"
+                "動画がなくなったのか、取得先の問題なのかは特定できていません。"
+                "元動画と途中結果は保存されています。"
+            )
         else:
             code = "GEMINI_RESOURCE_NOT_FOUND"
             message = (
-                "Geminiが解析に必要な情報を参照できませんでした（HTTP 404）。"
-                "モデルと動画のどちらが原因かは特定できていません。"
+                f"Geminiの{label}でHTTP 404が返りました。"
+                "見つからない対象を特定できていません。"
                 "エラーの詳細を確認し、この作業から続きの処理を再開してください。"
             )
     elif status_code in (408, 504) or names & {"TimeoutError", "TimeoutException"}:
@@ -248,27 +337,14 @@ def describe_gemini_error(
         message = message.replace("途中結果は保存されています。", "")
         message += f"（診断コード: {code}）"
 
-    try:
-        sdk_version = metadata.version("google-genai")
-    except metadata.PackageNotFoundError:
-        sdk_version = "unknown"
-    if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", sdk_version):
-        sdk_version = "unknown"
-    diagnostic: dict[str, Any] = {
-        "provider": "gemini",
-        "operation": operation,
-        "operation_label": label,
-        "code": code,
+    diagnostic = _base_diagnostic(operation=operation, model=model, code=code, retryable=retryable)
+    diagnostic.update({
         "http_status": status_code,
         "exception_type": type(error).__name__ if type(error).__name__ in _EXCEPTION_NAMES else "Exception",
-        "model": model if re.fullmatch(r"(?:models/)?gemini-[A-Za-z0-9._-]{1,100}", model) else "unknown",
-        "sdk_version": sdk_version,
-        "retryable": retryable,
-        "api_version": GEMINI_API_VERSION,
         "resource_kind": resource_kind,
         "model_check": model_check,
         "file_check": file_check,
-    }
+    })
     if status:
         diagnostic["provider_status"] = status
     if reason:

@@ -84,8 +84,9 @@ def test_wrapped_tls_failure_is_not_reduced_to_generic_network_error():
 def test_404_recovery_uses_operation_and_does_not_claim_global_model_change_repairs_old_job():
     error = api_error(404, "NOT_FOUND")
     message, diagnostic = describe_gemini_error(error, operation="processing", model="gemini-2.5-flash")
-    assert diagnostic["code"] == "GEMINI_FILE_NOT_FOUND"
-    assert "送り直し" in message
+    assert diagnostic["code"] == "GEMINI_FILE_LOOKUP_FAILED"
+    assert diagnostic["resource_kind"] == "unknown"
+    assert "動画情報の取得" in message and "特定できていません" in message
     message, diagnostic = describe_gemini_error(error, operation="generate", model="gemini-2.5-flash")
     assert diagnostic["code"] == "GEMINI_RESOURCE_NOT_FOUND"
     assert diagnostic["resource_kind"] == "unknown"

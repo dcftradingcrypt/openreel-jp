@@ -21,7 +21,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from openreel.studio import __version__
 from openreel.studio.chatgpt_auth import ChatGPTAuthError
-from openreel.studio.gemini_catalog import GEMINI_API_VERSION, filter_gemini_models, recommend_gemini_model
+from openreel.studio.gemini_catalog import (
+    GEMINI_API_BASE_URL,
+    GEMINI_API_VERSION,
+    filter_gemini_models,
+    recommend_gemini_model,
+)
 from openreel.studio.jobs import VIDEO_SUFFIXES, JobManager
 from openreel.studio.media import MediaError
 from openreel.studio.media_setup import MediaSetup, media_available
@@ -45,6 +50,7 @@ class CreateRequest(RequestModel):
     youtube_url: str | None = Field(default=None, max_length=2048)
     settings: StudioSettings = Field(default_factory=StudioSettings)
     manual_segments: list[Span] | None = Field(default=None, min_length=1, max_length=3)
+    connection_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
     @model_validator(mode="after")
     def one_source(self):
@@ -55,11 +61,15 @@ class CreateRequest(RequestModel):
 
 class RenderRequest(RequestModel):
     candidate_ids: list[str] = Field(min_length=1, max_length=8)
+    connection_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    expected_model: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class ResumeRequest(RequestModel):
     max_model_calls: int | None = Field(default=None, ge=1, le=200)
     model: str | None = Field(default=None, min_length=1, max_length=200)
+    connection_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    expected_model: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class EditRequest(RequestModel):
@@ -91,7 +101,24 @@ def create_app(
     app = FastAPI(title="OpenReel JP", version=__version__, lifespan=lifespan)
     app.state.manager = manager
     app.state.media_setup = media_setup
+    # An opaque process-local revision binds a screen's selection to the
+    # connection it saw. It contains no key-derived information and is never
+    # persisted with a job. A restart also invalidates an old browser screen.
+    app.state.gemini_connection_revision = uuid.uuid4().hex
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
+
+    def require_current_connection(provider: str, revision: str | None) -> None:
+        if (
+            provider == "gemini" and revision is not None
+            and revision != app.state.gemini_connection_revision
+        ):
+            raise HTTPException(409, "接続設定が変わりました。画面の接続状態を更新してから、もう一度操作してください。")
+
+    def require_current_model(job: dict, expected: str | None) -> None:
+        if expected is not None and expected != job["settings"].get("model"):
+            raise HTTPException(
+                409, "この作業のモデルが別の画面で変更されました。現在の設定を確認してから、もう一度操作してください。"
+            )
 
     @app.middleware("http")
     async def local_origin(request: Request, call_next):
@@ -146,7 +173,10 @@ def create_app(
             "data_dir": str(manager.store.root),
             "warnings": manager.store.warnings,
             "providers": {
-                "gemini": {"configured": bool(manager.api_key), "model": manager.default_model},
+                "gemini": {
+                    "configured": bool(manager.api_key), "model": manager.default_model,
+                    "connection_revision": app.state.gemini_connection_revision,
+                },
                 "chatgpt": chatgpt,
                 "manual": {"available": True},
             },
@@ -237,16 +267,21 @@ def create_app(
             if manager.provider_busy("gemini"):
                 raise ValueError("Geminiを使う作業を停止してから接続設定を変更してください。")
             manager.api_key = key
+            app.state.gemini_connection_revision = uuid.uuid4().hex
         if selected:
             manager.default_model = selected
-        return {"configured": bool(manager.api_key), "model": manager.default_model, "verified": False}
+        return {
+            "configured": bool(manager.api_key), "model": manager.default_model, "verified": False,
+            "connection_revision": app.state.gemini_connection_revision,
+        }
 
     @app.delete("/api/connection")
     async def disconnect():
         if manager.provider_busy("gemini"):
             raise ValueError("処理を停止してから接続設定を消してください。")
         manager.api_key = ""
-        return {"configured": False}
+        app.state.gemini_connection_revision = uuid.uuid4().hex
+        return {"configured": False, "connection_revision": app.state.gemini_connection_revision}
 
     @app.get("/api/models")
     async def models(provider: str = "gemini"):
@@ -279,14 +314,18 @@ def create_app(
         if provider != "gemini":
             raise ValueError("接続方法を選び直してください。")
         manager.require_key()
+        api_key = manager.api_key
+        connection_revision = app.state.gemini_connection_revision
 
         async def fetch_models():
             from google import genai
             from google.genai import types
 
             client = genai.Client(
-                api_key=manager.api_key, vertexai=False,
-                http_options=types.HttpOptions(api_version=GEMINI_API_VERSION, timeout=30000),
+                api_key=api_key, vertexai=False,
+                http_options=types.HttpOptions(
+                    base_url=GEMINI_API_BASE_URL, api_version=GEMINI_API_VERSION, timeout=30000,
+                ),
             )
             try:
                 items = []
@@ -299,11 +338,18 @@ def create_app(
 
         try:
             found = await asyncio.wait_for(fetch_models(), 45)
+            require_current_connection("gemini", connection_revision)
             preferred = recommend_gemini_model(found, manager.default_model)
-            return {"models": found, "recommended_model": preferred, "verified": False}
+            return {
+                "models": found, "recommended_model": preferred, "verified": False,
+                "connection_revision": connection_revision,
+            }
+        except HTTPException:
+            raise
         except Exception as error:
             from openreel.studio.gemini_errors import describe_gemini_error
 
+            require_current_connection("gemini", connection_revision)
             message, _ = describe_gemini_error(error, operation="models", model=manager.default_model)
             raise HTTPException(502, message) from None
 
@@ -356,7 +402,9 @@ def create_app(
     async def create_job(body: CreateRequest):
         if not media_available():
             raise ValueError("先に「動画処理の準備」を完了してください。")
+        require_current_connection(body.settings.provider, body.connection_revision)
         await manager.check_connection(body.settings)
+        require_current_connection(body.settings.provider, body.connection_revision)
         source = body.input_path
         if body.source_id:
             if not IDENTIFIER.fullmatch(body.source_id):
@@ -387,8 +435,18 @@ def create_app(
     @app.post("/api/jobs/{job_id}/resume")
     async def resume_job(job_id: str, body: ResumeRequest | None = None):
         job = manager.store.get(job_id)
-        if job.get("resume_action", "analyze") == "analyze" or job["settings"].get("review_export"):
+        uses_ai = job.get("resume_action", "analyze") == "analyze" or job["settings"].get("review_export")
+        if uses_ai:
+            require_current_connection(
+                job["settings"].get("provider", "gemini"), body.connection_revision if body else None,
+            )
+        require_current_model(job, body.expected_model if body else None)
+        if uses_ai:
             await manager.check_connection(StudioSettings.model_validate(job["settings"]))
+            require_current_connection(
+                job["settings"].get("provider", "gemini"), body.connection_revision if body else None,
+            )
+        require_current_model(job, body.expected_model if body else None)
         return manager.resume(
             job_id, max_model_calls=body.max_model_calls if body else None, model=body.model if body else None,
         )
@@ -397,7 +455,12 @@ def create_app(
     async def render_job(job_id: str, body: RenderRequest):
         job = manager.store.get(job_id)
         if job["settings"].get("review_export"):
+            require_current_connection(job["settings"].get("provider", "gemini"), body.connection_revision)
+        require_current_model(job, body.expected_model)
+        if job["settings"].get("review_export"):
             await manager.check_connection(StudioSettings.model_validate(job["settings"]))
+            require_current_connection(job["settings"].get("provider", "gemini"), body.connection_revision)
+        require_current_model(job, body.expected_model)
         return manager.render(job_id, body.candidate_ids)
 
     @app.patch("/api/jobs/{job_id}/candidates/{candidate_id}")

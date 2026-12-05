@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openreel-jp"
-version = "0.3.4"
+version = "0.3.5"
 description = "Japanese content-first OpenReel: coherent visual stories, silent videos and resumable Shorts editing"
 readme = "README.md"
 license = "GPL-3.0-or-later"

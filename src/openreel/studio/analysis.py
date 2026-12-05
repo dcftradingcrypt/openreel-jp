@@ -18,8 +18,14 @@ from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .gemini_catalog import GEMINI_API_VERSION
-from .gemini_errors import GEMINI_OPERATIONS, describe_gemini_error, gemini_http_status, gemini_resource_kind
+from .gemini_catalog import GEMINI_API_BASE_URL, GEMINI_API_VERSION
+from .gemini_errors import (
+    GEMINI_OPERATIONS,
+    describe_gemini_error,
+    gemini_http_status,
+    gemini_resource_kind,
+    gemini_result_diagnostic,
+)
 from .models import AnalysisReport, Candidate, Evidence, Span, StudioSettings
 from .prompts import PROMPT_VERSION, detail_prompt, review_prompt, scan_prompt, synthesis_prompt
 
@@ -218,39 +224,57 @@ class _CallBudget:
 
 class _GeminiBackend:
     def __init__(self, api_key: str, model: str):
+        self.model = model
+        self.operation = "prepare"
         if not api_key.strip():
-            raise StudioAnalysisError("Gemini APIキーを設定してください。")
+            raise self._result_error("Gemini APIキーを設定してください。", code="GEMINI_API_KEY_MISSING")
         try:
             from google import genai
             from google.genai import types
         except ImportError as error:
+            _, diagnostic = describe_gemini_error(error, operation=self.operation, model=self.model)
             raise StudioAnalysisError(
-                "google-genai が必要です。アプリの依存パッケージをインストールしてください。"
+                "google-genai が必要です。アプリの依存パッケージをインストールしてください。",
+                diagnostic=diagnostic,
             ) from error
         self.types = types
-        self.model = model
         self._prepared = False
         self._prepare_lock = asyncio.Lock()
-        self.operation = "prepare"
         try:
             self.client = genai.Client(
                 api_key=api_key.strip(),
                 vertexai=False,
                 http_options=types.HttpOptions(
+                    base_url=GEMINI_API_BASE_URL,
                     api_version=GEMINI_API_VERSION,
                     timeout=180_000,
                     retry_options=types.HttpRetryOptions(attempts=1),
                 ),
             )
         except ImportError as error:
+            _, diagnostic = describe_gemini_error(error, operation=self.operation, model=self.model)
             raise StudioAnalysisError(
                 "Gemini接続に必要な追加パッケージが不足しています。セットアップを再実行してください。"
-                "SOCKSプロキシを使う場合は socksio が必要です。"
+                "SOCKSプロキシを使う場合は socksio が必要です。",
+                diagnostic=diagnostic,
             ) from error
         except Exception as error:
             message, diagnostic = describe_gemini_error(error, operation=self.operation, model=self.model)
             raise StudioAnalysisError(message, diagnostic=diagnostic) from None
         self.cleanup_warnings: list[str] = []
+
+    def _result_error(
+        self, message: str, *, code: str, retryable: bool = False, uploaded: Any = None,
+        response_issue: str | None = None, finish_reason: Any = None, block_reason: Any = None,
+    ) -> StudioAnalysisError:
+        return StudioAnalysisError(
+            message,
+            diagnostic=gemini_result_diagnostic(
+                operation=self.operation, model=self.model, code=code, retryable=retryable,
+                uploaded=uploaded, response_issue=response_issue,
+                finish_reason=finish_reason, block_reason=block_reason,
+            ),
+        )
 
     async def prepare(self) -> None:
         """Read model metadata before video work, without claiming inference works."""
@@ -304,14 +328,9 @@ class _GeminiBackend:
 
         model_check, file_check = await asyncio.gather(inspect_resource("model"), inspect_resource("file"))
         kind = gemini_resource_kind(error, operation="generate")
-        if kind == "unknown":
-            if model_check == "not_found" and file_check in {"available", "not_applicable"}:
-                kind = "model"
-            elif file_check == "not_found" and model_check == "available":
-                kind = "file"
-            elif file_check == "not_applicable":
-                # This request contains text only: it has no uploaded-file reference.
-                kind = "model"
+        # The GET observations are useful evidence about these separate
+        # operations. They do not establish what the original generation route
+        # could not find; even a text-only request can fail at its endpoint.
         return {"resource_kind": kind, "model_check": model_check, "file_check": file_check}
 
     async def generate(
@@ -324,6 +343,7 @@ class _GeminiBackend:
         cancelled: Cancelled,
     ) -> ResponseT:
         uploaded = None
+        uploaded_name = None
         self.operation = "prepare"
         try:
             _check_cancelled(cancelled)
@@ -331,10 +351,13 @@ class _GeminiBackend:
             _check_cancelled(cancelled)
             contents: list[Any] = []
             if video is not None:
-                if video.stat().st_size >= 2 * 1024**3:
-                    raise StudioAnalysisError("解析用の動画区間が大きすぎます。解析区間を短くしてください。")
-                _check_cancelled(cancelled)
                 self.operation = "upload"
+                if video.stat().st_size >= 2 * 1024**3:
+                    raise self._result_error(
+                        "解析用の動画区間が大きすぎます。解析区間を短くしてください。",
+                        code="GEMINI_VIDEO_TOO_LARGE",
+                    )
+                _check_cancelled(cancelled)
                 # Paths cause google-genai to put the basename in an ASCII HTTP
                 # header. A binary stream supports Japanese filenames without
                 # sending a local filename or holding the whole video in memory.
@@ -344,15 +367,38 @@ class _GeminiBackend:
                         config=self.types.UploadFileConfig(mime_type="video/mp4"),
                     )
                 self.operation = "processing"
+                uploaded_name = getattr(uploaded, "name", None)
+                if not uploaded_name:
+                    raise self._result_error(
+                        "Geminiから送信済み動画の識別情報が返らず、読み込み状況を確認できませんでした。",
+                        code="GEMINI_FILE_REFERENCE_MISSING", uploaded=uploaded,
+                    )
                 deadline = time.monotonic() + 600
                 while str(getattr(uploaded.state, "value", uploaded.state)).upper() == "PROCESSING":
                     _check_cancelled(cancelled)
                     if time.monotonic() >= deadline:
-                        raise StudioAnalysisError("動画の受信処理が時間内に完了しませんでした。再開できます。")
+                        raise self._result_error(
+                            "動画の受信処理が時間内に完了しませんでした。途中結果は保存されています。",
+                            code="GEMINI_FILE_PROCESSING_TIMEOUT", retryable=True, uploaded=uploaded,
+                        )
                     await asyncio.sleep(2)
-                    uploaded = await self.client.aio.files.get(name=uploaded.name)
-                if str(getattr(uploaded.state, "value", uploaded.state)).upper() != "ACTIVE" or not uploaded.uri:
-                    raise StudioAnalysisError("Geminiで解析用動画を読み込めませんでした。再開できます。")
+                    uploaded = await self.client.aio.files.get(name=uploaded_name)
+                state = str(getattr(uploaded.state, "value", uploaded.state)).upper()
+                if state == "FAILED":
+                    raise self._result_error(
+                        "Geminiが送信済み動画の読み込みに失敗しました。元動画と途中結果は保存されています。",
+                        code="GEMINI_FILE_PROCESSING_FAILED", uploaded=uploaded,
+                    )
+                if state != "ACTIVE":
+                    raise self._result_error(
+                        "Geminiに送った動画が解析可能な状態になっていません。元動画と途中結果は保存されています。",
+                        code="GEMINI_FILE_STATE_INVALID", uploaded=uploaded,
+                    )
+                if not uploaded.uri:
+                    raise self._result_error(
+                        "Geminiから動画の参照先が返らず、解析を開始できませんでした。",
+                        code="GEMINI_FILE_REFERENCE_MISSING", uploaded=uploaded,
+                    )
                 contents.append(
                     self.types.Part(
                         file_data=self.types.FileData(file_uri=uploaded.uri, mime_type="video/mp4"),
@@ -383,31 +429,49 @@ class _GeminiBackend:
                 for candidate in (getattr(response, "candidates", None) or [])
             }
             if "MAX_TOKENS" in finish_reasons:
-                _, diagnostic = describe_gemini_error(
-                    ValueError("response token limit"), operation="response", model=self.model,
-                )
-                diagnostic.update(code="GEMINI_OUTPUT_LIMIT", finish_reason="MAX_TOKENS")
-                raise StudioAnalysisError(
+                raise self._result_error(
                     "Geminiの回答が出力量の上限で途切れたため、解析結果を確定できませんでした。"
-                    "エラー情報をコピーしてお知らせください。",
-                    diagnostic=diagnostic,
+                    "途中結果は保存されています。",
+                    code="GEMINI_OUTPUT_LIMIT", response_issue="incomplete", finish_reason="MAX_TOKENS",
                 )
             if "CONTINUATION" in finish_reasons:
-                _, diagnostic = describe_gemini_error(
-                    ValueError("incomplete response"), operation="response", model=self.model,
-                )
-                diagnostic.update(code="GEMINI_RESPONSE_INCOMPLETE", finish_reason="CONTINUATION")
-                raise StudioAnalysisError(
+                raise self._result_error(
                     "Geminiの回答が途中で終了したため、解析結果を確定できませんでした。"
-                    "エラー情報をコピーしてお知らせください。",
-                    diagnostic=diagnostic,
+                    "途中結果は保存されています。",
+                    code="GEMINI_RESPONSE_INCOMPLETE", response_issue="incomplete", finish_reason="CONTINUATION",
                 )
-            if not response.text:
-                raise StudioAnalysisError("AIから解析結果が返りませんでした。候補0件としては扱いません。")
+            finish_reason = next(iter(finish_reasons)) if len(finish_reasons) == 1 else "UNKNOWN"
+            block_reason = getattr(getattr(response, "prompt_feedback", None), "block_reason", None)
+            block_reason = getattr(block_reason, "value", block_reason)
+            if block_reason and block_reason != "BLOCKED_REASON_UNSPECIFIED":
+                raise self._result_error(
+                    "Geminiが入力を受け付けなかったため、解析結果を取得できませんでした。",
+                    code="GEMINI_RESPONSE_BLOCKED", response_issue="blocked", block_reason=block_reason,
+                )
+            unsuccessful_reasons = finish_reasons - {"STOP", "FINISH_REASON_UNSPECIFIED", "NONE", ""}
+            if unsuccessful_reasons:
+                # A safety rejection or another aborted candidate can still
+                # contain parseable JSON. Its finish state takes precedence.
+                # Retain compatibility with older responses omitting the field.
+                raise self._result_error(
+                    "Geminiの回答が正常に完了していないため、解析結果として採用できませんでした。"
+                    "途中結果は保存されています。",
+                    code="GEMINI_RESPONSE_INCOMPLETE", response_issue="incomplete",
+                    finish_reason=sorted(unsuccessful_reasons)[0],
+                )
+            text = response.text
+            if not text or not text.strip():
+                raise self._result_error(
+                    "AIから解析結果が返りませんでした。候補0件としては扱いません。",
+                    code="GEMINI_RESPONSE_EMPTY", response_issue="empty", finish_reason=finish_reason,
+                )
             try:
-                return schema.model_validate_json(response.text)
+                return schema.model_validate_json(text)
             except (ValidationError, ValueError) as error:
-                raise StudioAnalysisError("AIの回答形式を確認できません。途中結果を残して停止しました。") from error
+                raise self._result_error(
+                    "AIの回答形式を確認できません。途中結果を残して停止しました。",
+                    code="GEMINI_RESPONSE_INVALID", response_issue="invalid_json", finish_reason=finish_reason,
+                ) from error
         except (asyncio.CancelledError, StudioAnalysisError):
             raise
         except Exception as error:
@@ -417,10 +481,9 @@ class _GeminiBackend:
             if self.operation == "generate" and gemini_http_status(error) == 404:
                 try:
                     checks = await self._probe_missing_resource(error, uploaded)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    # A diagnostic read must not replace the original API failure.
+                except (asyncio.CancelledError, Exception):
+                    # A diagnostic read (including its cancellation) must not
+                    # replace the API failure that already occurred.
                     checks = {
                         "resource_kind": gemini_resource_kind(error, operation="generate"),
                         "model_check": "failed", "file_check": "failed" if uploaded else "not_applicable",
@@ -431,10 +494,10 @@ class _GeminiBackend:
             )
             raise StudioAnalysisError(message, diagnostic=diagnostic) from None
         finally:
-            if uploaded is not None and uploaded.name:
+            if uploaded_name:
                 try:
                     # Cleanup also runs after failed processing, parsing or cancellation.
-                    await asyncio.wait_for(self.client.aio.files.delete(name=uploaded.name), timeout=20)
+                    await asyncio.wait_for(self.client.aio.files.delete(name=uploaded_name), timeout=20)
                 except BaseException:
                     self.cleanup_warnings.append("Geminiへ送った一時動画の削除を確認できませんでした。")
 
@@ -528,12 +591,20 @@ class _Session:
             )
             return value, False
         finally:
-            if not task.done():
+            if not task.done() and not task.cancelling():
                 task.cancel()
-                try:
-                    await task
-                except BaseException:
-                    pass
+            try:
+                # Settle even a completed child: cancellation can arrive after
+                # its failure but before this caller retrieves the result. A
+                # known production failure must survive cancellation during
+                # diagnostic reads or cleanup and reach the saved job record.
+                await task
+            except StudioAnalysisError:
+                raise
+            except (asyncio.CancelledError, Exception):
+                # Keep the caller's existing cancellation/error when the child
+                # has no known analysis failure to report.
+                pass
 
     async def close(self) -> None:
         try:

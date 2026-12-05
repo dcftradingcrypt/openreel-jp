@@ -278,7 +278,7 @@ async def test_model_preparation_fails_before_video_work_and_reserving_budget(mo
         with pytest.raises(analysis.StudioAnalysisError) as caught:
             await session.request("scan", analysis._ScanResponse, "fixture", video_factory, 1, "確認中", 0)
         assert caught.value.diagnostic["operation"] == "model_check"
-        expected = {"missing": "GEMINI_MODEL_NOT_FOUND", "unsupported": "GEMINI_MODEL_UNSUPPORTED",
+        expected = {"missing": "GEMINI_MODEL_LOOKUP_FAILED", "unsupported": "GEMINI_MODEL_UNSUPPORTED",
                     "timeout": "GEMINI_TIMEOUT"}[failure]
         assert caught.value.diagnostic["code"] == expected
         assert session.budget.count == 0
@@ -396,8 +396,12 @@ async def test_generation_404_checks_metadata_before_cleanup_without_retrying_in
         diagnostic = caught.value.diagnostic
         assert diagnostic["http_status"] == 404 and diagnostic["operation"] == "generate"
         assert private not in str(caught.value) + json.dumps(diagnostic)
-        expected = {"file_missing": "file", "model_missing": "model"}.get(probe, "unknown")
-        assert diagnostic["resource_kind"] == expected
+        # Separate metadata reads do not prove the target of the original 404.
+        assert diagnostic["resource_kind"] == "unknown"
+        if probe == "file_missing":
+            assert diagnostic["file_check"] == "not_found" and diagnostic["model_check"] == "available"
+        if probe == "model_missing":
+            assert diagnostic["model_check"] == "not_found" and diagnostic["file_check"] == "available"
         if probe == "both_available":
             assert diagnostic["model_check"] == diagnostic["file_check"] == "available"
             assert "特定できていません" in str(caught.value)

@@ -14,6 +14,9 @@ from typing import Any
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_API_VERSION = "v1"
+# This editor connects to the Developer API. Unrelated SDK environment settings
+# must not silently send the user's key and videos to a different API gateway.
+GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/"
 
 
 @dataclass(frozen=True)
