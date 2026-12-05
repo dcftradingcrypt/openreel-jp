@@ -35,9 +35,18 @@ Windowsの通常の制限と長いパスを使う条件は、[Microsoft公式資
 
 ### 確認状況
 
-新しいテストケース・合成動画・確認機能は追加していません。既存の公開工程前の検査を実行し、変更した停止文言との不一致を直した後、Geminiと解析の既存58件が通過しました。他の既存検査では失敗がありませんでした。起動確認fixtureには既存APIが返す版番号を加え、画像バッチ保存確認の対象名を新しい短い名前へ合わせています。PythonのRuffと画面のJavaScript構文確認も通過しています。
+新しいテストケース・合成動画・確認機能は追加していません。既存の公開工程に必要な検査を実行し、Windowsの既存296件が通過しました。Linux側でも、最終変更に関係するGeminiと解析の既存58件が通過しています。起動確認fixtureには既存APIが返す版番号を加え、画像バッチ保存確認の対象名を新しい短い名前へ合わせています。PythonのRuffと画面のJavaScript構文確認も通過しています。
 
-Windowsの配布・公開ファイルの取得結果は、公開後にこの節へ記録します。公開工程の起動・手動書き出しの成功を、利用者の実アカウントでのGemini解析成功に置き換えて報告しません。
+公開コードは [`ebfc79eaca228cfe9463bf38725145244c24f107`](https://github.com/dcftradingcrypt/openreel-jp/commit/ebfc79eaca228cfe9463bf38725145244c24f107) です。[Windowsソース版の初回セットアップと再実行](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47542849865)および[Windows配布版の作成・実行](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47542849984)が成功しました。実際の配布EXEの起動、公式配布元からの動画処理ツール準備、手動切り出しの書き出し、終了・再起動・作業復元を通っています。
+
+[v0.3.7の公開タグ](https://github.com/dcftradingcrypt/openreel-jp/releases/tag/v0.3.7)が上記コミットを指すことを確認しました。公開後のWindows ZIP・ソースZIP・SHA256一覧を実際に取得し、GitHubのasset digestと公開SHA256一覧の両方に一致しました。両ZIP全体のCRC、EXE同梱、版番号0.3.7、画面コードを確認しました。ソース版の主要9ファイルも、Windowsの改行差を除いて上記コミットと一致しています。
+
+| 公開ファイル | バイト数 | SHA256 |
+| --- | ---: | --- |
+| `OpenReelJP-0.3.7-Windows-x64.zip` | 92,769,115 | `f3b3d00c023ea9080eade1f43e127ddcb280b76383ad561440271620aab52033` |
+| `OpenReelJP-0.3.7-source.zip` | 361,936 | `4dd979a47708b59e6cb3357c259671f4a4d183f8f334f84064d80fa60cb25f87` |
+
+利用者の実アカウントと26分06秒の元動画での解決確認は未完了です。公開工程の起動・手動書き出しの成功を、その動画のGemini解析成功に置き換えて報告しません。
 
 ## 0.3.6: 実際の404からの復旧と長尺入力を修正
 
