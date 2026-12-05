@@ -1,5 +1,31 @@
 # OpenReel JP — 検証記録
 
+## 0.3.1: Gemini の送信形式とエラー表示の修正
+
+確認日: 2026-12-05
+
+### 実サーバーで確認した不具合
+
+`google-genai 3.7.0` が生成する従来の `responseSchema` には、厳密なPydanticモデルの `additional_properties: false` が含まれていました。Googleの実APIへ、固定の無効なダミーキーと無害な文字列で送ると、HTTP 400 / `INVALID_ARGUMENT`、`Unknown name "additional_properties"` で拒否されました。動画や利用者のキーは使っていません。
+
+修正した `responseJsonSchema` のリクエストでは、この不正による拒否がなくなり、意図した `API_KEY_INVALID` の認証エラーまで進みました。APIの公開仕様も [v1 Discovery](https://generativelanguage.googleapis.com/$discovery/rest?version=v1) と [v1beta Discovery](https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta) の両方を確認しました。**この検証は実モデルの推論成功を意味しません。**
+
+### 自動テストと画面
+
+Linux / Python 3.12.16で **260件のPythonテストが通過**し、変更コードのRuffと差分の空白検査も通過しました。
+
+- Geminiの高水準処理を置き換えず、実SDKのHTTP境界を模擬し、4種類の回答形式をhttpx / httpx2で検査。
+- 日本語名の動画をストリームで送信し、Google側の処理待ち・生成・一時動画削除、異常応答とキャンセル時の削除を検査。
+- 400のキー不正と送信形式不正、403、429、503、タイムアウト、TLS、プロキシ障害を区別し、秘密情報がメッセージや診断に残らないことを検査。
+- 失敗した区間・工程と安全な診断情報の保存、アプリ再起動後の読み込み、再開時の古いエラー消去を検査。
+- 従来のGemini保存済み回答を再利用する既存の互換テストも通過。キャッシュの識別方法は変更していません。
+- Chromium / Playwrightで1440px・390pxの画面を確認。詳細の展開状態保持、実クリップボードのコピー、コピー拒否時の案内、再開後の詳細非表示、横はみ出しなしを確認。
+- 画面から実動画を手動で8秒・1080×1920に書き出す既存の検査も通過。
+
+Windows配布版は [Windows portableの検証](https://github.com/dcftradingcrypt/openreel-jp/actions/workflows/windows-portable.yml) でビルドし、EXEの起動・実FFmpegの準備・実動画の手動書き出し・再起動・全Pythonテストが成功した場合だけReleaseへ公開します。
+
+**実キーを使うGemini動画分析、日本語や動きの理解の正しさは未実測です。** 今回、利用者の26分06秒の元動画やPCにはアクセスしていません。
+
 ## 0.3.0: 初回導線、ChatGPT接続、手動編集、Windows配布版
 
 確認日: 2026-12-05

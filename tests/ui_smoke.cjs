@@ -131,6 +131,7 @@ async function inputChecks(origin) {
   assert.equal(await page.locator('#apiKey').inputValue(), '');
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
   assert.equal(await page.locator('#connectionPillText').innerText(), 'Gemini キー設定済み');
+  assert.match(await page.locator('#connectionMessage').innerText(), /動画の送信・分析は、開始後に確認/);
   assert.equal(await page.locator('#model').inputValue(), 'gemini-ui-test');
   assert.equal(await page.locator('#modelDetails').getAttribute('open'), null);
   await page.locator('#analyzeButton').click();
@@ -378,6 +379,7 @@ async function candidateChecks(origin) {
   let job = fixtureJob();
   const requests = [];
   const context = await browser.newContext({ viewport: { width: 1440, height: 1080 } });
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
   await context.route('**/api/**', async route => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
@@ -405,7 +407,7 @@ async function candidateChecks(origin) {
       const body = request.postDataJSON();
       requests.push({ action: 'resume', body });
       job.settings.max_model_calls = body.max_model_calls;
-      job.status = 'ready'; job.stage = '保存済み結果から再開しました'; job.error = null;
+      job.status = 'ready'; job.stage = '保存済み結果から再開しました'; job.error = null; job.error_details = null;
       return json(job);
     }
     if (pathname.endsWith('/cancel')) {
@@ -467,13 +469,40 @@ async function candidateChecks(origin) {
   await assertNoOverflow(page);
   await page.screenshot({ path: path.join(screenshots, 'exports-mobile-TEST.png'), fullPage: true });
 
-  job.status = 'failed'; job.error = 'テスト：AI依頼回数の上限に達しました'; job.settings.max_model_calls = 4;
+  job.status = 'failed'; job.stage = '全体確認 2/10（2:40〜5:40）'; job.settings.max_model_calls = 4;
+  job.error = 'テスト：Geminiがアプリからの送信内容を受け付けませんでした（HTTP 400）。アプリを最新版に更新してください。再発する場合は、エラーの詳細をコピーしてお知らせください。';
+  job.error_details = { provider: 'gemini', operation: 'generate', operation_label: 'AIによる内容の確認', code: 'GEMINI_REQUEST_INVALID', http_status: 400, exception_type: 'ClientError', model: 'gemini-2.5-flash', sdk_version: '3.7.0', stage: job.stage, provider_status: 'INVALID_ARGUMENT', raw_response: 'must-not-be-copied' };
   await page.reload({ waitUntil: 'networkidle' });
   await page.locator('#resumeBudget').waitFor();
+  assert.match(await page.locator('#jobStage').innerText(), /停止した工程：全体確認 2\/10/);
+  assert.equal(await page.locator('#resumeJob svg').getAttribute('aria-hidden'), 'true');
+  assert.equal(await page.locator('#jobErrorDetails').getAttribute('open'), null);
+  await page.locator('#jobErrorDetails > summary').click();
+  await page.locator('#copyErrorDetails').click();
+  await page.getByText('コピーしました。', { exact: true }).waitFor();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  assert.match(copied, /GEMINI_REQUEST_INVALID/);
+  assert.match(copied, /HTTP状態: 400/);
+  assert.match(copied, /停止した工程: 全体確認 2\/10/);
+  assert.ok(!copied.includes('must-not-be-copied') && !copied.includes(job.name));
+  await wait(2300); // Polling must preserve the expanded diagnostic and copy feedback.
+  assert.notEqual(await page.locator('#jobErrorDetails').getAttribute('open'), null);
+  assert.equal(await page.locator('#copyErrorStatus').innerText(), 'コピーしました。');
+  await assertNoOverflow(page);
+  await page.screenshot({ path: path.join(screenshots, 'gemini-error-mobile-TEST.png'), fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1080 });
+  await assertNoOverflow(page);
+  await page.screenshot({ path: path.join(screenshots, 'gemini-error-desktop-TEST.png'), fullPage: true });
+  await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error('clipboard denied in test'); }; });
+  await page.locator('#copyErrorDetails').click();
+  await page.getByText('コピーできませんでした。上の情報を選択してコピーしてください。', { exact: true }).waitFor();
+  assert.equal(await page.locator('#copyErrorDetails').isEnabled(), true);
   assert.equal(await page.locator('#resumeBudget').inputValue(), '4');
   await page.locator('#resumeBudget').fill('10');
   await page.locator('#resumeJob').click();
   await page.waitForFunction(() => document.getElementById('jobBadge').textContent === '候補の確認待ち');
+  assert.equal(await page.locator('#jobErrorDetails').isVisible(), false);
+  assert.equal(await page.locator('#jobErrorDiagnostic').textContent(), '');
   assert.equal(requests.find(r => r.action === 'resume').body.max_model_calls, 10);
   job.status = 'analyzing'; job.stage = 'テスト：分析中'; job.progress = 0.4;
   await page.reload({ waitUntil: 'networkidle' });

@@ -302,9 +302,10 @@ def create_app(
             )
             return {"models": found, "recommended_model": preferred, "verified": False}
         except Exception as error:
-            raise HTTPException(
-                502, "モデル一覧を取得できませんでした。キーと接続を確認してください。 " + manager.safe_error(error)
-            ) from error
+            from openreel.studio.gemini_errors import describe_gemini_error
+
+            message, _ = describe_gemini_error(error, operation="models", model=manager.default_model)
+            raise HTTPException(502, message) from None
 
     @app.post("/api/uploads")
     async def upload(file: UploadFile = File(...)):

@@ -111,6 +111,26 @@ class JobManager:
         message = re.sub(r"(?i)(access_token|refresh_token|id_token|code|state)=([^\s&]+)", r"\1=[非表示]", message)
         return message[-1600:]
 
+    def safe_error_details(self, diagnostic: object) -> dict | None:
+        """Persist only bounded, known diagnostic fields, never a raw response."""
+        if not isinstance(diagnostic, dict):
+            return None
+        details: dict = {}
+        for field in (
+            "provider", "operation", "operation_label", "code", "exception_type", "model", "sdk_version",
+            "provider_status", "provider_reason",
+        ):
+            value = diagnostic.get(field)
+            if isinstance(value, str) and value.strip():
+                details[field] = self.safe_error(ValueError(value))[:200]
+        status = diagnostic.get("http_status")
+        if type(status) is int and 100 <= status <= 599:
+            details["http_status"] = status
+        retryable = diagnostic.get("retryable")
+        if type(retryable) is bool:
+            details["retryable"] = retryable
+        return details or None
+
     def require_key(self) -> None:
         if not self.api_key:
             raise ValueError("Gemini APIキーを接続設定に入力してください。動画の分析にはAPI接続が必要です。")
@@ -185,6 +205,7 @@ class JobManager:
             "exports": {},
             "warnings": [],
             "error": None,
+            "error_details": None,
             "created_at": now(),
             "updated_at": now(),
             "resume_action": "manual" if settings.provider == "manual" else "analyze",
@@ -269,10 +290,11 @@ class JobManager:
         job = self.store.get(job_id)
         try:
             async with self.gate:
+                job["error"] = None
+                job["error_details"] = None
                 settings = StudioSettings.model_validate(job["settings"])
                 if action == "analyze" or settings.review_export:
                     await self.check_connection(settings)
-                job["error"] = None
                 source = source_path(job["source"]) if job.get("source") else await self._download(job)
                 work = self.store.job_dir(job_id) / "analysis"
                 work.mkdir(parents=True, exist_ok=True)
@@ -342,8 +364,13 @@ class JobManager:
             raise
         except Exception as error:
             job["status"] = "failed"
-            job["stage"] = "処理を完了できませんでした"
+            # Keep the window/operation visible instead of replacing it with a
+            # generic failure. Analysis results and their cache remain untouched.
+            job["stage"] = self.safe_error(ValueError(job.get("stage") or "処理を開始しています"))
             job["error"] = self.safe_error(error)
+            job["error_details"] = self.safe_error_details(getattr(error, "diagnostic", None))
+            if job["error_details"]:
+                job["error_details"]["stage"] = job["stage"]
             self.store.save(job)
 
     async def _render(self, job: dict, source: Path, settings: StudioSettings, work: Path) -> None:
@@ -418,6 +445,7 @@ class JobManager:
         job["status"] = "queued"
         job["stage"] = "保存済みの工程から再開します"
         job["error"] = None
+        job["error_details"] = None
         self.store.save(job)
         self.tasks[job_id] = asyncio.create_task(self._run(job_id, action))
         return job
@@ -469,6 +497,7 @@ class JobManager:
         job["status"] = "queued"
         job["stage"] = "書き出しを待っています"
         job["error"] = None
+        job["error_details"] = None
         self.store.save(job)
         self.tasks[job_id] = asyncio.create_task(self._run(job_id, "render"))
         return job

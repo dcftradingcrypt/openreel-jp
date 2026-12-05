@@ -18,6 +18,7 @@ from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .gemini_errors import GEMINI_OPERATIONS, describe_gemini_error
 from .models import AnalysisReport, Candidate, Evidence, Span, StudioSettings
 from .prompts import PROMPT_VERSION, detail_prompt, review_prompt, scan_prompt, synthesis_prompt
 
@@ -29,6 +30,10 @@ _BUDGET_LOCK = threading.Lock()
 
 class StudioAnalysisError(RuntimeError):
     """A safe, user-facing failure; never contains API credentials or raw responses."""
+
+    def __init__(self, message: str, *, diagnostic: dict | None = None):
+        super().__init__(message)
+        self.diagnostic = diagnostic
 
 
 class AnalysisBackend(Protocol):
@@ -221,6 +226,7 @@ class _GeminiBackend:
             ) from error
         self.types = types
         self.model = model
+        self.operation = "prepare"
         try:
             self.client = genai.Client(
                 api_key=api_key.strip(),
@@ -234,10 +240,9 @@ class _GeminiBackend:
                 "Gemini接続に必要な追加パッケージが不足しています。セットアップを再実行してください。"
                 "SOCKSプロキシを使う場合は socksio が必要です。"
             ) from error
-        except Exception:
-            raise StudioAnalysisError(
-                "Gemini接続を準備できません。接続設定とネットワーク設定を確認してください。"
-            ) from None
+        except Exception as error:
+            message, diagnostic = describe_gemini_error(error, operation=self.operation, model=self.model)
+            raise StudioAnalysisError(message, diagnostic=diagnostic) from None
         self.cleanup_warnings: list[str] = []
 
     async def generate(
@@ -250,16 +255,23 @@ class _GeminiBackend:
         cancelled: Cancelled,
     ) -> ResponseT:
         uploaded = None
+        self.operation = "prepare"
         try:
             contents: list[Any] = []
             if video is not None:
                 if video.stat().st_size >= 2 * 1024**3:
                     raise StudioAnalysisError("解析用の動画区間が大きすぎます。解析区間を短くしてください。")
                 _check_cancelled(cancelled)
-                uploaded = await self.client.aio.files.upload(
-                    file=video,
-                    config=self.types.UploadFileConfig(mime_type="video/mp4"),
-                )
+                self.operation = "upload"
+                # Paths cause google-genai to put the basename in an ASCII HTTP
+                # header. A binary stream supports Japanese filenames without
+                # sending a local filename or holding the whole video in memory.
+                with video.open("rb") as stream:
+                    uploaded = await self.client.aio.files.upload(
+                        file=stream,
+                        config=self.types.UploadFileConfig(mime_type="video/mp4"),
+                    )
+                self.operation = "processing"
                 deadline = time.monotonic() + 600
                 while str(getattr(uploaded.state, "value", uploaded.state)).upper() == "PROCESSING":
                     _check_cancelled(cancelled)
@@ -277,16 +289,20 @@ class _GeminiBackend:
                 )
             contents.append(prompt)
             _check_cancelled(cancelled)
+            self.operation = "generate"
             reserve()
             response = await self.client.aio.models.generate_content(
                 model=self.model,
                 contents=contents,
                 config=self.types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=schema,
-                    temperature=0.1,
+                    # Our strict Pydantic schemas contain additionalProperties.
+                    # Gemini's legacy OpenAPI responseSchema does not support it;
+                    # send JSON Schema through its dedicated field instead.
+                    response_json_schema=schema.model_json_schema(),
                 ),
             )
+            self.operation = "response"
             if not response.text:
                 raise StudioAnalysisError("AIから解析結果が返りませんでした。候補0件としては扱いません。")
             try:
@@ -296,17 +312,10 @@ class _GeminiBackend:
         except (asyncio.CancelledError, StudioAnalysisError):
             raise
         except Exception as error:
-            # Provider error messages may include request data; do not propagate them.
-            code = getattr(error, "code", None) or getattr(error, "status_code", None)
-            if code in (401, 403):
-                message = "Geminiへの接続が許可されませんでした。APIキーとモデルの利用権限を確認してください。"
-            elif code == 429:
-                message = "Geminiの利用上限に達しました。利用枠を確認してから再開してください。"
-            elif code == 404:
-                message = "選択したGeminiモデルが見つかりません。利用できるモデルを選んでください。"
-            else:
-                message = "Geminiとの通信に失敗しました。接続状態を確認して再開してください。"
-            raise StudioAnalysisError(message) from None
+            # Only allowlisted diagnostic fields are persisted. Provider error
+            # messages can contain credentials or request data and stay private.
+            message, diagnostic = describe_gemini_error(error, operation=self.operation, model=self.model)
+            raise StudioAnalysisError(message, diagnostic=diagnostic) from None
         finally:
             if uploaded is not None and uploaded.name:
                 try:
@@ -384,7 +393,9 @@ class _Session:
                     break
                 # Poll cancellation often; send a heartbeat only every ~20 seconds.
                 if int(time.monotonic()) % 20 < 2:
-                    await self.progress(message + "（AIの確認を待っています）", fraction)
+                    operation = getattr(self.backend, "operation", None)
+                    detail = GEMINI_OPERATIONS.get(operation, "AIの確認を待っています")
+                    await self.progress(f"{message}（{detail}）", fraction)
             value = await task
             metadata = getattr(self.backend, "last_input_metadata", {})
             self.last_input_metadata = metadata if isinstance(metadata, dict) else {}

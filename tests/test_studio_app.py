@@ -298,6 +298,84 @@ async def test_errors_are_redacted_and_invalid_external_requests_blocked(editor,
     assert TEST_KEY not in (manager.store.job_dir(job["id"]) / "job.json").read_text(encoding="utf-8")
 
 
+async def test_gemini_failure_keeps_stage_and_safe_details_then_clears_on_resume(
+    editor, silent_video, monkeypatch,
+):
+    client, manager = editor
+    await client.post("/api/connection", json={"api_key": TEST_KEY})
+    stage = "全体確認 2/10（2:40〜5:40）"
+
+    async def failed_analysis(**kwargs):
+        await kwargs["progress"](stage, 0.25)
+        raise analysis.StudioAnalysisError(
+            "Geminiがアプリからの送信内容を受け付けませんでした（HTTP 400）。",
+            diagnostic={
+                "provider": "gemini", "operation": "generate", "operation_label": "AIによる内容の確認",
+                "code": "GEMINI_REQUEST_INVALID", "http_status": 400, "exception_type": "ClientError",
+                "model": "gemini-2.5-flash", "sdk_version": "3.7.0", "retryable": False,
+                "provider_status": "INVALID_ARGUMENT",
+                "raw_response": {"key": TEST_KEY, "prompt": "private video description"},
+                "request_url": "https://example.invalid/?key=" + TEST_KEY,
+                "stage": "must not overwrite the application's stage",
+            },
+        )
+
+    monkeypatch.setattr(analysis, "analyze_video", failed_analysis)
+    job = manager.create(StudioSettings(min_seconds=0.5, max_seconds=3), source=str(silent_video))
+    await manager.tasks[job["id"]]
+    assert job["status"] == "failed" and job["stage"] == stage
+    assert job["progress"] == 0.25 and job["report"] is None
+    details = job["error_details"]
+    assert details["operation"] == "generate" and details["http_status"] == 400
+    assert details["stage"] == stage and details["provider_status"] == "INVALID_ARGUMENT"
+    assert "raw_response" not in details and "request_url" not in details
+    persisted = (manager.store.job_dir(job["id"]) / "job.json").read_text(encoding="utf-8")
+    assert TEST_KEY not in persisted and "private video description" not in persisted
+    reloaded = JobStore(manager.store.root).get(job["id"])
+    assert reloaded["stage"] == stage and reloaded["error_details"] == details
+    assert (await client.get(f"/api/jobs/{job['id']}")).json()["error_details"] == details
+
+    monkeypatch.setattr(analysis, "analyze_video", fake_analysis)
+    resumed = await client.post(f"/api/jobs/{job['id']}/resume", json={})
+    assert resumed.status_code == 200
+    assert resumed.json()["error"] is None and resumed.json()["error_details"] is None
+    await manager.tasks[job["id"]]
+    assert job["status"] == "ready" and job["error_details"] is None
+    assert job["settings"]["model"] == "gemini-2.5-flash"
+
+
+async def test_diagnostic_allowlist_rejects_unknown_fields_and_redacts_known_values(editor):
+    _, manager = editor
+    manager.api_key = TEST_KEY
+    details = manager.safe_error_details({
+        "provider": "gemini", "model": TEST_KEY, "operation": ["invalid"],
+        "exception_type": "x" * 1000, "http_status": True, "retryable": "yes",
+        "raw_response": TEST_KEY,
+    })
+    assert details == {"provider": "gemini", "model": "[非表示]", "exception_type": "x" * 200}
+    assert manager.safe_error_details(None) is None
+
+
+async def test_gemini_model_listing_failure_returns_safe_specific_message(editor, monkeypatch):
+    from google import genai
+    from google.genai.errors import ClientError
+
+    client, _ = editor
+    await client.post("/api/connection", json={"api_key": TEST_KEY})
+
+    def unavailable_client(**kwargs):
+        raise ClientError(400, {"error": {
+            "status": "INVALID_ARGUMENT", "message": "API key not valid: " + TEST_KEY,
+            "details": [{"reason": "API_KEY_INVALID", "private": TEST_KEY}],
+        }})
+
+    monkeypatch.setattr(genai, "Client", unavailable_client)
+    response = await client.get("/api/models?provider=gemini")
+    assert response.status_code == 502
+    assert "APIキーを受け付けませんでした" in response.json()["detail"]
+    assert TEST_KEY not in response.text and "private" not in response.text
+
+
 def test_only_single_youtube_video_urls_are_allowed():
     assert youtube_url("https://youtu.be/abcdefghijk?t=8") == "https://www.youtube.com/watch?v=abcdefghijk"
     for url in [

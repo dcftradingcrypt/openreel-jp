@@ -8,7 +8,7 @@
 
 ## Windows で始める — Python の準備は不要です
 
-1. **[最新版のダウンロード](https://github.com/dcftradingcrypt/openreel-jp/releases/latest)** を開き、Assets から **`OpenReelJP-0.3.0-Windows-x64.zip`** を保存します。対象は **Windows 10 / 11 の64ビット版** です。`Source code` は開発者向けなので、通常はこちらの Windows ZIP を選びます。
+1. **[最新版のダウンロード](https://github.com/dcftradingcrypt/openreel-jp/releases/latest)** を開き、Assets から **`OpenReelJP-0.3.1-Windows-x64.zip`** を保存します。対象は **Windows 10 / 11 の64ビット版** です。`Source code` は開発者向けなので、通常はこちらの Windows ZIP を選びます。
 2. ZIP を右クリックして **「すべて展開」** し、展開先の **`OpenReelJP.exe`** を開きます。周りのファイルも必要なので、EXE だけを別の場所へ移さず、フォルダ一式を残します。
 3. ブラウザに日本語画面が開きます。初回に準備の案内が出たら **「動画処理の準備」** を押します。動画処理ツール FFmpeg / ffprobe を配布元から取得します。
 4. **ChatGPT / Gemini / 自分で区間を選ぶ** のどれかを選びます。まず書き出しを試すなら、ログイン不要の **「自分で区間を選ぶ」** で始められます。
@@ -19,6 +19,8 @@ FFmpeg は Windows ZIP に同梱せず、ボタンを押したときに [Gyan �
 YouTube の取得に必要な Deno と yt-dlp の補助スクリプトは Windows 配布版に含めています。追加の実行環境を自分で入れる必要はありません。
 
 **詳しい最初の1本の手順 → [GETTING_STARTED_JA.md](GETTING_STARTED_JA.md)**
+
+**0.3.1 は Gemini の「通信に失敗しました」を引き起こす送信形式を修正しています。** 0.3.0 の配布版を使っていた場合は、古いアプリを **「アプリを終了」** で止め、新しい ZIP を展開して開きます。キーを入力し直し、元の作業の **「続きから再開」** を押してください。標準の保存先と解析済みの結果を引き継ぎます。[更新手順](GETTING_STARTED_JA.md#030-の配布版から更新する) / [修正と検証内容](VALIDATION.md)
 
 ## 3つの使い方
 
