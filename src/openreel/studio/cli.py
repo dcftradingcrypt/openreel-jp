@@ -43,7 +43,7 @@ def arguments() -> argparse.ArgumentParser:
     for command in (run, resume):
         command.add_argument(
             "--model-recovery", action=argparse.BooleanOptionalAction, default=None,
-            help="Geminiの公式移行先を使い、404時は対応Flashへ一度だけ切替（新規は有効、料金はモデルで変動）",
+            help="Geminiの公式移行先を使い、404や再送後も続く503で対応Flashへ一度だけ切替（料金はモデルで変動）",
         )
     sub.add_parser("doctor", help="起動に必要な環境を確認する")
     return parser

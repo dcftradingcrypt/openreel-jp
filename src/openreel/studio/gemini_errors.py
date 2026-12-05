@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from importlib import metadata
 from typing import Any
 
@@ -76,6 +79,29 @@ def gemini_http_status(error: BaseException) -> int | None:
         if isinstance(value, str) and re.fullmatch(r"[1-5][0-9]{2}", value):
             return int(value)
     return None
+
+
+def gemini_retry_after_seconds(error: BaseException) -> float | None:
+    """Read an HTTP retry minimum without retaining headers or response text."""
+    headers = getattr(getattr(error, "response", None), "headers", None)
+    if headers is None:
+        return None
+    try:
+        value = headers.get("retry-after") or headers.get("Retry-After")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not isinstance(value, str) or len(value) > 256:
+        return None
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        return float(int(value))
+    try:
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        return max(0.0, deadline.timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def gemini_input_limit_exceeded(error: BaseException) -> bool:

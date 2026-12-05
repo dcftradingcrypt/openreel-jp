@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import math
+import random
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -33,6 +34,7 @@ from .gemini_errors import (
     gemini_input_limit_exceeded,
     gemini_resource_kind,
     gemini_result_diagnostic,
+    gemini_retry_after_seconds,
 )
 from .models import AnalysisReport, Candidate, Evidence, Span, StudioSettings
 from .prompts import (
@@ -249,6 +251,9 @@ class _GeminiBackend:
     _INLINE_VIDEO_MAX_BYTES = 12 * 1024**2
     _INLINE_REQUEST_MAX_BYTES = 20_000_000
     _MAX_GENERATION_HOPS = 4
+    _TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+    _TRANSIENT_RETRY_DELAYS = (5.0, 15.0, 30.0)
+    _MAX_RETRY_DELAY = 120.0
 
     def __init__(self, api_key: str, model: str, *, model_recovery: bool = True):
         self.requested_model = model.strip().removeprefix("models/")
@@ -257,6 +262,11 @@ class _GeminiBackend:
         self.models_used: list[str] = []
         self.recovery_events: list[dict[str, Any]] = []
         self.last_input_metadata: dict[str, Any] = {}
+        self.retry_state: dict[str, Any] | None = None
+        self.last_retry_error: StudioAnalysisError | None = None
+        self._generation_requests = 0
+        self._transient_retries = 0
+        self._model_retry_not_before = 0.0
         self._model_recovery_used = False
         self._cached_recovery_restored = False
         self._cached_model_call_count = -1
@@ -342,8 +352,9 @@ class _GeminiBackend:
         operation = event.get("operation")
         if isinstance(operation, str) and operation in GEMINI_OPERATIONS:
             safe["operation"] = operation
-        if event.get("http_status") == 404:
-            safe["http_status"] = 404
+        status = event.get("http_status")
+        if type(status) is int and status in {404, 503}:
+            safe["http_status"] = status
         code = event.get("code")
         if isinstance(code, str) and 1 <= len(code) <= 80 and all(
             char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for char in code
@@ -396,13 +407,21 @@ class _GeminiBackend:
         self._cached_recovery_restored = effective != canonical
 
     async def _recover_model(self, diagnostic: dict[str, Any]) -> bool:
-        """Select one advertised current Flash model after a real model-route 404."""
+        """Use one advertised Flash after a model 404 or exhausted generation 503."""
+        missing_model = (
+            diagnostic.get("http_status") == 404
+            and diagnostic.get("operation") in {"model_check", "count_tokens", "generate"}
+            and diagnostic.get("resource_kind") != "file"
+            and diagnostic.get("file_check") != "not_found"
+        )
+        unavailable_model = (
+            diagnostic.get("http_status") == 503
+            and diagnostic.get("operation") == "generate"
+            and diagnostic.get("retry_stop_reason") == "attempt_limit"
+        )
         if (
             not self.model_recovery or self._model_recovery_used
-            or diagnostic.get("http_status") != 404
-            or diagnostic.get("operation") not in {"model_check", "count_tokens", "generate"}
-            or diagnostic.get("resource_kind") == "file"
-            or diagnostic.get("file_check") == "not_found"
+            or not (missing_model or unavailable_model)
         ):
             return False
 
@@ -439,7 +458,8 @@ class _GeminiBackend:
         self._supports_count_tokens = False
         self._record_recovery({
             "type": "model_fallback", "from_model": previous, "to_model": replacement,
-            "operation": diagnostic["operation"], "http_status": 404, "code": diagnostic.get("code"),
+            "operation": diagnostic["operation"], "http_status": diagnostic["http_status"],
+            "code": diagnostic.get("code"),
         })
         return True
 
@@ -641,17 +661,35 @@ class _GeminiBackend:
         reserve: Callable[[], None],
         cancelled: Cancelled,
     ) -> ResponseT:
+        self.retry_state = None
+        self.last_retry_error = None
+        self._generation_requests = 0
+        self._transient_retries = 0
+        self._model_retry_not_before = 0.0
         reuploaded = False
         while True:
             try:
                 return await self._generate_once(schema, prompt, video, fps, reserve, cancelled)
             except StudioAnalysisError as failure:
                 diagnostic = failure.diagnostic or {}
+                exhausted_service = (
+                    diagnostic.get("http_status") == 503
+                    and diagnostic.get("operation") == "generate"
+                    and diagnostic.get("retry_stop_reason") == "attempt_limit"
+                )
                 task = asyncio.current_task()
-                if diagnostic.get("http_status") != 404 or cancelled() or (task and task.cancelling()):
+                if cancelled() or (task and task.cancelling()):
+                    if failure is self.last_retry_error:
+                        # File cleanup can preserve a known API error while a
+                        # cancellation arrives. Keep that safe error for the
+                        # session's history, without turning cancel into failure.
+                        raise asyncio.CancelledError("解析を停止しました。途中結果は保存されています。") from None
+                    raise
+                if diagnostic.get("http_status") != 404 and not exhausted_service:
                     raise
                 missing_file = (
-                    video is not None and self.last_input_metadata.get("transport") == "files"
+                    diagnostic.get("http_status") == 404
+                    and video is not None and self.last_input_metadata.get("transport") == "files"
                     and (
                         diagnostic.get("resource_kind") == "file"
                         or diagnostic.get("file_check") == "not_found"
@@ -667,12 +705,147 @@ class _GeminiBackend:
                     continue
                 if diagnostic.get("operation") in {"count_tokens", "generate"}:
                     try:
+                        if exhausted_service and self.model_recovery and not self._model_recovery_used:
+                            await self._wait_for_model_recovery(cancelled)
                         recovered = await self._recover_model(diagnostic)
                     except asyncio.CancelledError:
+                        if exhausted_service:
+                            # The session records last_retry_error while keeping
+                            # an explicit user cancellation as cancellation.
+                            raise
                         recovered = False
                     if recovered:
                         continue
                 raise
+
+    def _generation_retry_error(
+        self, error: BaseException, *, retry_count: int,
+        stop_reason: str | None = None, message: str | None = None,
+    ) -> StudioAnalysisError:
+        if isinstance(error, StudioAnalysisError):
+            original_message, diagnostic = str(error), dict(error.diagnostic or {})
+        else:
+            original_message, diagnostic = describe_gemini_error(error, operation="generate", model=self.model)
+        diagnostic.update({"retry_count": retry_count, "retry_limit": len(self._TRANSIENT_RETRY_DELAYS)})
+        if stop_reason:
+            diagnostic["retry_stop_reason"] = stop_reason
+        if message is None and stop_reason == "attempt_limit":
+            message = (
+                f"Geminiへの同じ依頼を{retry_count}回再送しましたが、"
+                f"HTTP {diagnostic.get('http_status')}のエラーが続いたため停止しました。"
+                "これまで確定した結果は保存されています。"
+            )
+        elif message is None and stop_reason == "delay_limit":
+            message = (
+                f"Geminiから自動待機の上限（{self._MAX_RETRY_DELAY:g}秒）を超える待機時間が指定されました。"
+                "指定時刻より早い再送を避けて停止しました。これまで確定した結果は保存されています。"
+            )
+        return StudioAnalysisError(message or original_message, diagnostic=diagnostic)
+
+    @staticmethod
+    async def _wait_retry_deadline(deadline: float, cancelled: Cancelled) -> None:
+        while True:
+            _check_cancelled(cancelled)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.5, remaining))
+
+    async def _wait_for_model_recovery(self, cancelled: Cancelled) -> None:
+        """A different model must not bypass the last response's retry minimum."""
+        remaining = self._model_retry_not_before - time.monotonic()
+        if remaining <= 0:
+            return
+        self.retry_state = {
+            "http_status": 503, "attempt": len(self._TRANSIENT_RETRY_DELAYS) + 1,
+            "max_attempts": len(self._TRANSIENT_RETRY_DELAYS) + 1,
+            "delay_seconds": remaining, "next_retry_at": self._model_retry_not_before,
+            "next_action": "model_fallback",
+        }
+        try:
+            await self._wait_retry_deadline(self._model_retry_not_before, cancelled)
+        finally:
+            self.retry_state = None
+            self._model_retry_not_before = 0.0
+
+    async def _generate_with_retry(
+        self, contents: list[Any], config: Any,
+        reserve: Callable[[], None], cancelled: Cancelled,
+    ) -> Any:
+        """Retry one request, retaining its continuation token and uploaded File."""
+        max_attempts = len(self._TRANSIENT_RETRY_DELAYS) + 1
+        try:
+            for attempt in range(1, max_attempts + 1):
+                _check_cancelled(cancelled)
+                self.operation = "generate"
+                try:
+                    reserve()
+                except StudioAnalysisError as budget_error:
+                    if self.last_retry_error is None:
+                        raise
+                    # There was no new transmission. Keep the last actual HTTP
+                    # failure and the number of retries already sent.
+                    diagnostic = self.last_retry_error.diagnostic or {}
+                    self.last_retry_error = self._generation_retry_error(
+                        self.last_retry_error, retry_count=diagnostic.get("retry_count", 0),
+                        stop_reason="job_budget",
+                        message=(
+                            f"{budget_error} GeminiのHTTP {diagnostic.get('http_status')}の後、"
+                            "次の再送に必要な依頼回数が残っていないため停止しました。"
+                        ),
+                    )
+                    raise self.last_retry_error from None
+                self._generation_requests += 1
+                if attempt > 1:
+                    self._transient_retries += 1
+                    if self.last_retry_error is not None and self.last_retry_error.diagnostic is not None:
+                        self.last_retry_error.diagnostic["retry_count"] = attempt - 1
+                self.last_input_metadata.update({
+                    "generation_requests": self._generation_requests,
+                    "transient_retries": self._transient_retries,
+                })
+                try:
+                    response = await self.client.aio.models.generate_content(
+                        model=self.model, contents=contents, config=config,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    status = gemini_http_status(error)
+                    if status not in self._TRANSIENT_HTTP_STATUSES:
+                        self.last_retry_error = None
+                        raise
+                    self.last_retry_error = self._generation_retry_error(error, retry_count=attempt - 1)
+                    _check_cancelled(cancelled)
+                    retry_after = gemini_retry_after_seconds(error)
+                    if retry_after is not None and retry_after > self._MAX_RETRY_DELAY:
+                        self.last_retry_error = self._generation_retry_error(
+                            self.last_retry_error, retry_count=attempt - 1, stop_reason="delay_limit",
+                        )
+                        raise self.last_retry_error from None
+                    if attempt >= max_attempts:
+                        if status == 503 and retry_after is not None:
+                            self._model_retry_not_before = time.monotonic() + retry_after
+                        self.last_retry_error = self._generation_retry_error(
+                            self.last_retry_error, retry_count=attempt - 1, stop_reason="attempt_limit",
+                        )
+                        raise self.last_retry_error from None
+                    delay = min(
+                        self._MAX_RETRY_DELAY,
+                        max(self._TRANSIENT_RETRY_DELAYS[attempt - 1] + random.uniform(0.1, 1.0), retry_after or 0.0),
+                    )
+                    deadline = time.monotonic() + delay
+                    self.retry_state = {
+                        "http_status": status, "attempt": attempt + 1, "max_attempts": max_attempts,
+                        "delay_seconds": delay, "next_retry_at": deadline,
+                    }
+                    await self._wait_retry_deadline(deadline, cancelled)
+                    continue
+                self.last_retry_error = None
+                return response
+        finally:
+            self.retry_state = None
+        raise AssertionError("bounded retries must return or raise the actual failure")
 
     async def _generate_complete_response(
         self,
@@ -691,12 +864,7 @@ class _GeminiBackend:
         )
         fragments: list[str] = []
         for hop in range(self._MAX_GENERATION_HOPS):
-            _check_cancelled(cancelled)
-            self.operation = "generate"
-            reserve()
-            response = await self.client.aio.models.generate_content(
-                model=self.model, contents=contents, config=config,
-            )
+            response = await self._generate_with_retry(contents, config, reserve, cancelled)
             self.operation = "response"
             self.last_input_metadata["generation_hops"] = hop + 1
             candidates = getattr(response, "candidates", None) or []
@@ -1014,6 +1182,33 @@ class _Session:
             return f"{message}（{model}を使用）"
         return message
 
+    def _operation_progress(self, message: str) -> str:
+        operation = getattr(self.backend, "operation", None)
+        detail = GEMINI_OPERATIONS.get(operation, "AIの確認を待っています")
+        retry = getattr(self.backend, "retry_state", None)
+        if isinstance(retry, dict):
+            status = retry.get("http_status")
+            attempt, maximum = retry.get("attempt"), retry.get("max_attempts")
+            deadline = retry.get("next_retry_at")
+            if (
+                type(status) is int and 100 <= status <= 599
+                and type(deadline) in (int, float) and math.isfinite(deadline)
+            ):
+                remaining = max(0, math.ceil(deadline - time.monotonic()))
+                if retry.get("next_action") == "model_fallback":
+                    action = f"あと{remaining}秒で別モデルを確認します" if remaining else "別モデルを確認しています"
+                    detail = f"{action}（直前のHTTP {status}）"
+                elif type(attempt) is int and type(maximum) is int and 2 <= attempt <= maximum <= 200:
+                    count = f"自動再送 {attempt - 1}/{maximum - 1}回"
+                    if remaining:
+                        detail = (
+                            f"Geminiの一時エラー（HTTP {status}）。"
+                            f"あと{remaining}秒で同じ依頼を再送します・{count}"
+                        )
+                    else:
+                        detail = f"同じ依頼を再送しています・{count}・直前のHTTP {status}"
+        return self._progress_text(f"{message}（{detail}）")
+
     async def request(
         self,
         stage: str,
@@ -1061,17 +1256,21 @@ class _Session:
         task = asyncio.create_task(
             self.backend.generate(schema, prompt, video, fps, self.budget.reserve, self.cancelled)
         )
+        last_progress_text = self._progress_text(message)
+        last_progress_at = time.monotonic()
         try:
             while not task.done():
                 done, _ = await asyncio.wait({task}, timeout=2)
                 _check_cancelled(self.cancelled)
                 if done:
                     break
-                # Poll cancellation often; send a heartbeat only every ~20 seconds.
-                if int(time.monotonic()) % 20 < 2:
-                    operation = getattr(self.backend, "operation", None)
-                    detail = GEMINI_OPERATIONS.get(operation, "AIの確認を待っています")
-                    await self.progress(self._progress_text(f"{message}（{detail}）"), fraction)
+                # Retry waits can be shorter than the regular heartbeat. Show
+                # their changing countdown promptly while keeping this window.
+                current_progress = self._operation_progress(message)
+                current_time = time.monotonic()
+                if current_progress != last_progress_text or current_time - last_progress_at >= 20:
+                    await self.progress(current_progress, fraction)
+                    last_progress_text, last_progress_at = current_progress, current_time
             value = await task
             metadata = getattr(self.backend, "last_input_metadata", {})
             metadata = dict(metadata) if isinstance(metadata, dict) else {}
@@ -1087,9 +1286,22 @@ class _Session:
                     "input_metadata": self.last_input_metadata,
                 },
             )
-            if self._progress_text(message) != message:
-                await self.progress(self._progress_text(message), fraction)
+            completed_progress = self._progress_text(message)
+            if completed_progress != last_progress_text:
+                await self.progress(completed_progress, fraction)
             return value, False
+        except asyncio.CancelledError as interrupted:
+            retry_error = getattr(self.backend, "last_retry_error", None)
+            if isinstance(retry_error, StudioAnalysisError) and isinstance(retry_error.diagnostic, dict):
+                # The user can stop a pending recovery without erasing the
+                # known API failure or turning cancellation into a failed job.
+                interrupted.diagnostic = {
+                    **retry_error.diagnostic,
+                    "retry_stop_reason": "cancelled",
+                }
+                interrupted.analysis_stage = self._progress_text(message)
+                interrupted.retry_error_message = str(retry_error)
+            raise
         finally:
             if not task.done() and not task.cancelling():
                 task.cancel()
@@ -1099,7 +1311,10 @@ class _Session:
                 # known production failure must survive cancellation during
                 # diagnostic reads or cleanup and reach the saved job record.
                 await task
-            except StudioAnalysisError:
+            except StudioAnalysisError as failure:
+                # Keep the actual window as the failed stage, not a countdown
+                # that claims another request will still be sent after stopping.
+                failure.analysis_stage = self._progress_text(message)
                 raise
             except (asyncio.CancelledError, Exception):
                 # Keep the caller's existing cancellation/error when the child

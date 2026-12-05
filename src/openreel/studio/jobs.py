@@ -133,6 +133,15 @@ class JobManager:
         retryable = diagnostic.get("retryable")
         if type(retryable) is bool:
             details["retryable"] = retryable
+        for field in ("retry_count", "retry_limit"):
+            value = diagnostic.get(field)
+            if type(value) is int and 0 <= value <= 200:
+                details[field] = value
+        retry_stop_reason = diagnostic.get("retry_stop_reason")
+        if isinstance(retry_stop_reason, str) and retry_stop_reason in {
+            "attempt_limit", "job_budget", "delay_limit", "cancelled",
+        }:
+            details["retry_stop_reason"] = retry_stop_reason
         for field in ("model_available", "file_available"):
             if type(diagnostic.get(field)) is bool:
                 details[field] = diagnostic[field]
@@ -434,7 +443,23 @@ class JobManager:
                 else:
                     await self._render(job, source, settings, work)
                 self.store.save(job)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as interrupted:
+            diagnostic = getattr(interrupted, "diagnostic", None)
+            details = self.safe_error_details(diagnostic)
+            if details and details.get("retry_stop_reason") == "cancelled":
+                # This failure happened before cancellation. Keep its safe
+                # fields without inventing the time of the earlier API error.
+                stage = getattr(interrupted, "analysis_stage", None)
+                stage = stage if isinstance(stage, str) and stage else job.get("stage") or "内容の確認"
+                previous = getattr(interrupted, "retry_error_message", "Geminiが一時エラーを返しました。")
+                job["error"] = self.safe_error(ValueError(f"自動再送を中断しました。直前のエラー：{previous}"))
+                job["error_details"] = {
+                    **details, "stage": self.safe_error(ValueError(stage)), "app_version": __version__,
+                }
+                self._remember_error(job)
+                # App shutdown keeps an interrupted job's stage. Replace any
+                # pending countdown with the application-owned analysis stage.
+                job["stage"] = self.safe_error(ValueError(stage))
             if job["status"] != "interrupted":
                 job["status"] = "cancelled"
                 job["stage"] = "停止しました。保存した工程から再開できます。"
@@ -444,7 +469,10 @@ class JobManager:
             job["status"] = "failed"
             # Keep the window/operation visible instead of replacing it with a
             # generic failure. Analysis results and their cache remain untouched.
-            job["stage"] = self.safe_error(ValueError(job.get("stage") or "処理を開始しています"))
+            failed_stage = getattr(error, "analysis_stage", None)
+            if not isinstance(failed_stage, str) or not failed_stage:
+                failed_stage = job.get("stage") or "処理を開始しています"
+            job["stage"] = self.safe_error(ValueError(failed_stage))
             job["error"] = self.safe_error(error)
             job["error_details"] = self.safe_error_details(getattr(error, "diagnostic", None)) or {}
             job["error_details"].update(stage=job["stage"], app_version=__version__)
