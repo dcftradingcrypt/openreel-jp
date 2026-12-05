@@ -36,6 +36,19 @@ Chromium / Playwrightで1440px・390pxの実画面を操作し、モデル選択
 
 接続確認の準備中・実行中は、Geminiによる完成確認を伴う書き出しを画面側でも無効にし、終了後に戻ることを確認しました。AI確認なしの書き出し・手動書き出しは、同じ接続確認中も利用できます。
 
+### Windows配布版と公開ファイルの確認
+
+Windows Server 2025でも **308件のPythonテストが通過**しました。配布用EXEを外部Python・FFmpegのないPATHで起動し、アプリによるFFmpegの準備、日本語名の動画の読み込み、手動MP4書き出し・ダウンロード、終了・再起動・作業復元・二重起動を確認しています。[Windows配布版の実行結果](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47520712509)（コード: `8be21e7d08ed4af7c0de57cf69868e3cad9d4c2f`）。従来のソース版の初回セットアップ・再実行・データ保持・日本語パスでの起動も、[別のWindows検査](https://github.com/dcftradingcrypt/openreel-jp/actions/runs/47520712595)で通過しました。
+
+全検査後に公開された [v0.3.2](https://github.com/dcftradingcrypt/openreel-jp/releases/tag/v0.3.2) のWindows ZIP・ソースZIP・SHA256一覧を未認証で実際にダウンロードし、GitHubのダイジェストと公開SHA256一覧との一致、ZIP内部の整合性、EXEの同梱、ソースのバージョンを確認しました。
+
+| 配布ファイル | バイト数 | SHA256 |
+| --- | ---: | --- |
+| `OpenReelJP-0.3.2-Windows-x64.zip` | 92,735,930 | `651e04f2ca04ca397a4da6b1382cc44e1dc205bbde665ebe1a87f78d1ce359bc` |
+| `OpenReelJP-0.3.2-source.zip` | 340,108 | `397f2a1fdda192c131e36f3231b6d22a2b03c296d95af7e7220e42ac6c347c97` |
+
+これらはアプリと配布物の検査結果です。**利用者の実キー・元動画によるGemini分析と完成動画の最終確認は、引き続き未完了です。**
+
 ## 0.3.1: Gemini の送信形式とエラー表示の修正
 
 確認日: 2026-12-05
