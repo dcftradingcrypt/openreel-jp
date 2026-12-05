@@ -278,6 +278,7 @@ class JobManager:
             "error_record_id": None,
             "model_history": [],
             "analysis_model": None,
+            "analysis_models": [],
             "created_at": now(),
             "updated_at": now(),
             "resume_action": "manual" if settings.provider == "manual" else "analyze",
@@ -394,7 +395,12 @@ class JobManager:
                     if await asyncio.to_thread(fingerprint, source) != current_hash:
                         raise RuntimeError("分析中に元動画が変更されました。元動画を閉じて再開してください。")
                     job["report"] = report.model_dump(mode="json")
-                    job["analysis_model"] = settings.model
+                    # The requested model stays in settings; successful results
+                    # can use another model after Gemini recovery. Old reports
+                    # without provenance retain their recorded request model.
+                    models_used = list(dict.fromkeys(report.models_used or [settings.model]))
+                    job["analysis_models"] = models_used
+                    job["analysis_model"] = models_used[0] if len(models_used) == 1 else None
                     job["status"] = "ready"
                     job["stage"] = (
                         "候補を確認して書き出してください" if report.candidates else "条件に合う候補がありませんでした"
@@ -506,7 +512,9 @@ class JobManager:
                     backend_factory=self.backend_factory(settings),
                 )
                 result["review"] = {
-                    **review, "provider": settings.provider, "model": settings.model, "checked_at": now(),
+                    **review, "provider": settings.provider,
+                    "model": review.get("model", settings.model),
+                    "requested_model": settings.model, "checked_at": now(),
                     **({"api_version": GEMINI_API_VERSION} if settings.provider == "gemini" else {}),
                 }
                 job["report"]["model_calls"] = review.get("total_model_calls", job["report"].get("model_calls", 0))
@@ -525,7 +533,10 @@ class JobManager:
             job["stage"] = "書き出しが完了しました。再生して仕上がりを確認してください。"
         job["progress"] = 1.0
 
-    def resume(self, job_id: str, max_model_calls: int | None = None, model: str | None = None) -> dict:
+    def resume(
+        self, job_id: str, max_model_calls: int | None = None, model: str | None = None,
+        gemini_model_recovery: bool | None = None,
+    ) -> dict:
         job = self.store.get(job_id)
         if self.active(job_id):
             raise ValueError("この作業は処理中です。")
@@ -538,18 +549,25 @@ class JobManager:
         previous = StudioSettings.model_validate(job["settings"])
         if model is not None and previous.provider != "gemini":
             raise ValueError("再開時のモデル変更はGeminiの作業で利用できます。")
+        if gemini_model_recovery is not None and previous.provider != "gemini":
+            raise ValueError("別モデルで続ける設定はGeminiの作業で利用できます。")
         changes = {}
         if max_model_calls is not None:
             changes["max_model_calls"] = max_model_calls
         if model is not None:
             changes["model"] = model
+        if gemini_model_recovery is not None:
+            changes["gemini_model_recovery"] = gemini_model_recovery
         settings = StudioSettings.model_validate({**job["settings"], **changes})
         if settings.model != previous.model:
             job.setdefault("model_history", []).append({
                 "from_model": previous.model, "to_model": settings.model, "action": action, "changed_at": now(),
             })
-            if job.get("report") and not job.get("analysis_model"):
-                job["analysis_model"] = previous.model
+            if job.get("report") and not job.get("analysis_model") and not job.get("analysis_models"):
+                models_used = job["report"].get("models_used") or [previous.model]
+                job["analysis_models"] = list(dict.fromkeys(models_used))
+                if len(job["analysis_models"]) == 1:
+                    job["analysis_model"] = job["analysis_models"][0]
             for export in job.get("exports", {}).values():
                 review = export.get("review")
                 if isinstance(review, dict) and review.get("status") not in (None, "not_run"):

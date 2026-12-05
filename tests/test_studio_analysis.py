@@ -173,7 +173,7 @@ class FakeBackend:
     fail_theme = False
     duplicate_proposal = False
 
-    def __init__(self, api_key, model):
+    def __init__(self, api_key, model, *, model_recovery=True):
         self.cleanup_warnings = []
 
     async def close(self):
@@ -358,8 +358,8 @@ async def test_cancelled_job_does_not_call_model(pipeline):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["processing", "rate_limit", "cancel"])
-async def test_real_backend_cleans_uploaded_file_on_failure(tmp_path, failure):
-    from google.genai import types
+async def test_real_backend_cleans_uploaded_file_on_failure(tmp_path, monkeypatch, failure):
+    from google import genai
 
     video = tmp_path / "video.mp4"
     video.write_bytes(b"fixture")
@@ -385,18 +385,15 @@ async def test_real_backend_cleans_uploaded_file_on_failure(tmp_path, failure):
     async def get_model(**kwargs):
         return SimpleNamespace(supported_actions=["generateContent"])
 
-    backend = object.__new__(analysis._GeminiBackend)
-    backend.types = types
-    backend.model = "fixture-model"
-    backend._prepared = False
-    backend._prepare_lock = asyncio.Lock()
-    backend.cleanup_warnings = []
-    backend.client = SimpleNamespace(
+    client = SimpleNamespace(
         aio=SimpleNamespace(
             files=SimpleNamespace(upload=upload, delete=delete),
             models=SimpleNamespace(generate_content=generate_content, get=get_model),
         )
     )
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: client)
+    backend = analysis._GeminiBackend("fixture-key-not-used", "fixture-model", model_recovery=False)
+    backend._INLINE_VIDEO_MAX_BYTES = 0
     expected = asyncio.CancelledError if failure == "cancel" else analysis.StudioAnalysisError
     with pytest.raises(expected) as error:
         await backend.generate(analysis._ScanResponse, "fixture", video, 8, lambda: reserved.append(1), lambda: False)

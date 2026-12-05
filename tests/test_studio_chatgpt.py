@@ -546,7 +546,8 @@ async def test_v021_gemini_cache_reuses_analysis_and_export_without_new_requests
         {
             "source": fingerprint,
             "settings": settings.model_dump(
-                exclude={"provider", "max_model_calls", "layout", "aspect_ratio", "review_export"}
+                exclude={"provider", "max_model_calls", "layout", "aspect_ratio", "review_export",
+                         "gemini_model_recovery"}
             ),
             "version": PROMPT_VERSION,
         }
@@ -582,7 +583,7 @@ async def test_v021_gemini_cache_reuses_analysis_and_export_without_new_requests
         {
             "export": fingerprint,
             "candidate": candidate.model_dump(),
-            "settings": settings.model_dump(exclude={"provider", "max_model_calls"}),
+            "settings": settings.model_dump(exclude={"provider", "max_model_calls", "gemini_model_recovery"}),
             "version": PROMPT_VERSION,
         }
     )

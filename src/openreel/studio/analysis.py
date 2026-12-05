@@ -18,16 +18,35 @@ from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .gemini_catalog import GEMINI_API_BASE_URL, GEMINI_API_VERSION
+from .errors import StudioAnalysisError, StudioInputTooLarge
+from .gemini_catalog import (
+    GEMINI_API_BASE_URL,
+    GEMINI_API_VERSION,
+    canonical_gemini_model,
+    filter_gemini_models,
+    gemini_recovery_model,
+)
 from .gemini_errors import (
     GEMINI_OPERATIONS,
     describe_gemini_error,
     gemini_http_status,
+    gemini_input_limit_exceeded,
     gemini_resource_kind,
     gemini_result_diagnostic,
 )
 from .models import AnalysisReport, Candidate, Evidence, Span, StudioSettings
-from .prompts import PROMPT_VERSION, detail_prompt, review_prompt, scan_prompt, synthesis_prompt
+from .prompts import (
+    PROMPT_VERSION,
+    detail_merge_prompt,
+    detail_prompt,
+    detail_window_prompt,
+    review_merge_prompt,
+    review_prompt,
+    review_window_prompt,
+    scan_prompt,
+    synthesis_prompt,
+)
+from .video_windows import request_video_windows, video_window_seconds
 
 Progress = Callable[[str, float], Awaitable[None]]
 Cancelled = Callable[[], bool]
@@ -35,14 +54,6 @@ ResponseT = TypeVar("ResponseT", bound=BaseModel)
 _BUDGET_LOCK = threading.Lock()
 _GEMINI_MODEL_TIMEOUT = 30
 _GEMINI_PROBE_TIMEOUT = 10
-
-
-class StudioAnalysisError(RuntimeError):
-    """A safe, user-facing failure; never contains API credentials or raw responses."""
-
-    def __init__(self, message: str, *, diagnostic: dict | None = None):
-        super().__init__(message)
-        self.diagnostic = diagnostic
 
 
 class AnalysisBackend(Protocol):
@@ -161,6 +172,16 @@ class _ReviewResponse(_ProviderModel):
     continuity_ok: bool
 
 
+class _ReviewWindowResponse(_ProviderModel):
+    summary: str
+    evidence: list[_LocalEvidence]
+    warnings: list[str]
+    framing_ok: bool
+    continuity_ok: bool
+    opening_clear: bool
+    ending_clear: bool
+
+
 def _check_cancelled(cancelled: Cancelled) -> None:
     if cancelled():
         raise asyncio.CancelledError("解析を停止しました。保存済みの区間から再開できます。")
@@ -223,8 +244,29 @@ class _CallBudget:
 
 
 class _GeminiBackend:
-    def __init__(self, api_key: str, model: str):
-        self.model = model
+    # The video guide sets a 20 MB limit for the complete inline request. Leave
+    # room for base64 expansion, the prompt, its JSON Schema and JSON framing.
+    _INLINE_VIDEO_MAX_BYTES = 12 * 1024**2
+    _INLINE_REQUEST_MAX_BYTES = 20_000_000
+
+    def __init__(self, api_key: str, model: str, *, model_recovery: bool = True):
+        self.requested_model = model.strip().removeprefix("models/")
+        self.model_recovery = model_recovery
+        self.model = canonical_gemini_model(model) if model_recovery else self.requested_model
+        self.models_used: list[str] = []
+        self.recovery_events: list[dict[str, Any]] = []
+        self.last_input_metadata: dict[str, Any] = {}
+        self._model_recovery_used = False
+        self._cached_recovery_restored = False
+        self._cached_model_call_count = -1
+        self._live_generation_succeeded = False
+        self._attempted_models: set[str] = set()
+        self._input_token_limit: int | None = None
+        self._supports_count_tokens = False
+        if self.model != self.requested_model:
+            self._record_recovery({
+                "type": "official_alias", "from_model": self.requested_model, "to_model": self.model,
+            })
         self.operation = "prepare"
         if not api_key.strip():
             raise self._result_error("Gemini APIキーを設定してください。", code="GEMINI_API_KEY_MISSING")
@@ -263,6 +305,143 @@ class _GeminiBackend:
             raise StudioAnalysisError(message, diagnostic=diagnostic) from None
         self.cleanup_warnings: list[str] = []
 
+    @property
+    def actual_model(self) -> str:
+        return self.model
+
+    @staticmethod
+    def _safe_model(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        value = value.removeprefix("models/")
+        if not 1 <= len(value) <= 160:
+            return None
+        if not all(char.isascii() and (char.isalnum() or char in "._-/") for char in value):
+            return None
+        return value
+
+    def _record_recovery(self, event: Any) -> None:
+        """Keep a bounded public history, including when loading a local cache."""
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        if not isinstance(kind, str) or kind not in {
+            "official_alias", "model_fallback", "file_reupload",
+        }:
+            return
+        safe: dict[str, Any] = {"type": kind}
+        for key in ("from_model", "to_model"):
+            model = self._safe_model(event.get(key))
+            if model:
+                safe[key] = model
+        if safe["type"] in {"official_alias", "model_fallback"} and (
+            "from_model" not in safe or "to_model" not in safe
+        ):
+            return
+        operation = event.get("operation")
+        if isinstance(operation, str) and operation in GEMINI_OPERATIONS:
+            safe["operation"] = operation
+        if event.get("http_status") == 404:
+            safe["http_status"] = 404
+        code = event.get("code")
+        if isinstance(code, str) and 1 <= len(code) <= 80 and all(
+            char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for char in code
+        ):
+            safe["code"] = code
+        if safe not in self.recovery_events:
+            self.recovery_events.append(safe)
+            self.recovery_events[:] = self.recovery_events[-100:]
+
+    def restore_cached_model(self, metadata: dict) -> None:
+        """Resume a successful saved replacement without retrying a retired ID."""
+        if not self.model_recovery or not isinstance(metadata, dict):
+            return
+        requested = self._safe_model(metadata.get("requested_model"))
+        effective = self._safe_model(metadata.get("effective_model"))
+        if requested != self.requested_model or effective is None:
+            return
+        canonical = canonical_gemini_model(self.requested_model)
+        if effective != canonical and gemini_recovery_model([{"id": effective}]) != effective:
+            return
+        events = metadata.get("recovery_events", [])
+        if isinstance(events, list):
+            for event in events[:100]:
+                self._record_recovery(event)
+        if effective not in self.models_used:
+            self.models_used.append(effective)
+        if self._model_recovery_used or self._live_generation_succeeded:
+            return
+        call_count = metadata.get("model_call_count")
+        if type(call_count) is int and call_count > 0:
+            if call_count <= self._cached_model_call_count:
+                return
+            # Cache reads follow video order, which can differ from creation
+            # order after a resumed A -> B -> A recovery. The newest successful
+            # generation request is the authoritative saved choice.
+            self._cached_model_call_count = call_count
+        elif self._cached_model_call_count >= 0:
+            return
+        elif self._cached_recovery_restored and effective != self.model:
+            return
+        # Older windows do not override the newer saved model choice.
+        if self.model != effective:
+            self.model = effective
+            self._prepared = False
+            self._input_token_limit = None
+            self._supports_count_tokens = False
+        # Reading old successful output does not spend this execution's
+        # recovery attempt. A key or model can have changed since then.
+        # Only live model requests enter _attempted_models.
+        self._cached_recovery_restored = effective != canonical
+
+    async def _recover_model(self, diagnostic: dict[str, Any]) -> bool:
+        """Select one advertised current Flash model after a real model-route 404."""
+        if (
+            not self.model_recovery or self._model_recovery_used
+            or diagnostic.get("http_status") != 404
+            or diagnostic.get("operation") not in {"model_check", "count_tokens", "generate"}
+            or diagnostic.get("resource_kind") == "file"
+            or diagnostic.get("file_check") == "not_found"
+        ):
+            return False
+
+        async def available_models() -> list[dict[str, str]]:
+            items = []
+            async for item in await self.client.aio.models.list():
+                items.append(item)
+                if len(items) >= 1000:
+                    break
+            return filter_gemini_models(items)
+
+        self.operation = "models"
+        try:
+            available = await asyncio.wait_for(available_models(), timeout=_GEMINI_MODEL_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A failed catalog read must not replace the original real failure.
+            return False
+        finally:
+            self.operation = str(diagnostic["operation"])
+        replacement = gemini_recovery_model(
+            available, excluded=self._attempted_models | {self.model},
+            preferred=canonical_gemini_model(self.requested_model),
+        )
+        if replacement is None:
+            return False
+        previous = self.model
+        self.model = replacement
+        self._attempted_models.add(replacement)
+        self._model_recovery_used = True
+        self._prepared = False
+        self._input_token_limit = None
+        self._supports_count_tokens = False
+        self._record_recovery({
+            "type": "model_fallback", "from_model": previous, "to_model": replacement,
+            "operation": diagnostic["operation"], "http_status": 404, "code": diagnostic.get("code"),
+        })
+        return True
+
     def _result_error(
         self, message: str, *, code: str, retryable: bool = False, uploaded: Any = None,
         response_issue: str | None = None, finish_reason: Any = None, block_reason: Any = None,
@@ -283,19 +462,30 @@ class _GeminiBackend:
         async with self._prepare_lock:
             if self._prepared:
                 return
-            self.operation = "model_check"
-            try:
-                model = await asyncio.wait_for(
-                    self.client.aio.models.get(model=self.model), timeout=_GEMINI_MODEL_TIMEOUT,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                message, diagnostic = describe_gemini_error(
-                    error, operation="model_check", model=self.model,
-                    model_check="not_found" if gemini_http_status(error) == 404 else "failed",
-                )
-                raise StudioAnalysisError(message, diagnostic=diagnostic) from None
+            while True:
+                self.operation = "model_check"
+                try:
+                    self._attempted_models.add(self.model)
+                    model = await asyncio.wait_for(
+                        self.client.aio.models.get(model=self.model), timeout=_GEMINI_MODEL_TIMEOUT,
+                    )
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    message, diagnostic = describe_gemini_error(
+                        error, operation="model_check", model=self.model,
+                        model_check="not_found" if gemini_http_status(error) == 404 else "failed",
+                    )
+                    try:
+                        recovered = await self._recover_model(diagnostic)
+                    except asyncio.CancelledError:
+                        # Keep the known API failure if cancellation interrupts
+                        # the optional recovery catalog read.
+                        recovered = False
+                    if recovered:
+                        continue
+                    raise StudioAnalysisError(message, diagnostic=diagnostic) from None
             if "generateContent" not in (getattr(model, "supported_actions", None) or []):
                 _, diagnostic = describe_gemini_error(
                     ValueError("unsupported model operation"), operation="model_check", model=self.model,
@@ -307,9 +497,14 @@ class _GeminiBackend:
                     "この作業の「再開に使うモデル」で動画分析用のモデルを選んでください。",
                     diagnostic=diagnostic,
                 )
+            limit = getattr(model, "input_token_limit", None)
+            self._input_token_limit = limit if type(limit) is int and limit > 0 else None
+            self._supports_count_tokens = "countTokens" in (getattr(model, "supported_actions", None) or [])
             self._prepared = True
 
-    async def _probe_missing_resource(self, error: BaseException, uploaded: Any) -> dict[str, str]:
+    async def _probe_missing_resource(
+        self, error: BaseException, uploaded: Any, *, operation: str = "generate",
+    ) -> dict[str, str]:
         """Bounded metadata reads diagnose 404s; they never prove generation access."""
         async def inspect_resource(kind: str) -> str:
             if kind == "file" and (uploaded is None or not getattr(uploaded, "name", None)):
@@ -327,13 +522,155 @@ class _GeminiBackend:
                 return "not_found" if gemini_http_status(failure) == 404 else "failed"
 
         model_check, file_check = await asyncio.gather(inspect_resource("model"), inspect_resource("file"))
-        kind = gemini_resource_kind(error, operation="generate")
+        kind = gemini_resource_kind(error, operation=operation)
         # The GET observations are useful evidence about these separate
         # operations. They do not establish what the original generation route
         # could not find; even a text-only request can fail at its endpoint.
         return {"resource_kind": kind, "model_check": model_check, "file_check": file_check}
 
+    async def _inline_video(self, video: Path, prompt: str, schema: type[ResponseT]) -> bytes | None:
+        size = video.stat().st_size
+        other_bytes = len(json.dumps([prompt, schema.model_json_schema()], ensure_ascii=True).encode("ascii")) + 65536
+        if (
+            size > self._INLINE_VIDEO_MAX_BYTES
+            or 4 * ((size + 2) // 3) + other_bytes >= self._INLINE_REQUEST_MAX_BYTES
+        ):
+            return None
+
+        def read_bounded() -> bytes:
+            with video.open("rb") as stream:
+                return stream.read(self._INLINE_VIDEO_MAX_BYTES + 1)
+
+        data = await asyncio.to_thread(read_bounded)
+        # Recheck after reading so a file changed between stat/open cannot make
+        # the request exceed the limit or read an unbounded amount of memory.
+        if (
+            len(data) > self._INLINE_VIDEO_MAX_BYTES
+            or 4 * ((len(data) + 2) // 3) + other_bytes >= self._INLINE_REQUEST_MAX_BYTES
+        ):
+            return None
+        return data
+
+    async def _preflight_input(
+        self, contents: list[Any], schema: type[ResponseT], *,
+        has_video: bool, uploaded: Any, cancelled: Cancelled,
+    ) -> None:
+        if not has_video:
+            self.last_input_metadata["preflight"] = "not_required_text"
+            return
+        if self._input_token_limit is None:
+            self.last_input_metadata["preflight"] = "model_limit_unavailable"
+            return
+        self.last_input_metadata["input_token_limit"] = self._input_token_limit
+        if not self._supports_count_tokens:
+            self.last_input_metadata["preflight"] = "count_tokens_unavailable"
+            return
+        _check_cancelled(cancelled)
+        self.operation = "count_tokens"
+        try:
+            count = await self.client.aio.models.count_tokens(model=self.model, contents=contents)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            status = gemini_http_status(error)
+            message = getattr(error, "message", None)
+            hint = message.lower()[:16000] if isinstance(message, str) else ""
+            explicitly_unsupported = any(text in hint for text in (
+                "counttokens is not supported", "count_tokens is not supported",
+                "counttokens is not implemented", "unsupported method: counttokens",
+                "method counttokens is not supported",
+            ))
+            if status in {405, 501} or (status in {400, 404} and explicitly_unsupported):
+                # The analysis planner still bounds every video window. Lack
+                # of this optional endpoint must not prevent real generation.
+                self._supports_count_tokens = False
+                self.last_input_metadata["preflight"] = "count_tokens_unavailable"
+                return
+            if status == 404:
+                try:
+                    checks = await self._probe_missing_resource(error, uploaded, operation="count_tokens")
+                except (asyncio.CancelledError, Exception):
+                    checks = {
+                        "resource_kind": gemini_resource_kind(error, operation="count_tokens"),
+                        "model_check": "failed", "file_check": "failed" if uploaded else "not_applicable",
+                    }
+                if checks["model_check"] == "available" and checks["file_check"] in {
+                    "available", "not_applicable",
+                }:
+                    # Some models advertise generation while this separate
+                    # utility endpoint is unavailable. Use the bounded real
+                    # video request; its outcome decides generation access.
+                    self._supports_count_tokens = False
+                    self.last_input_metadata["preflight"] = "count_tokens_unavailable"
+                    return
+                self._prepared = False
+                guidance, diagnostic = describe_gemini_error(
+                    error, operation="count_tokens", model=self.model, **checks,
+                )
+                raise StudioAnalysisError(guidance, diagnostic=diagnostic) from None
+            raise
+        _check_cancelled(cancelled)
+        total = getattr(count, "total_tokens", None)
+        if type(total) is not int or total < 0:
+            self.last_input_metadata["preflight"] = "count_result_unavailable"
+            return
+        # Developer API countTokens cannot take generation_config. Count the
+        # actual media/prompt, then conservatively allow one token per ASCII
+        # schema byte plus framing space, instead of claiming an exact total.
+        margin = len(json.dumps(schema.model_json_schema(), ensure_ascii=True).encode("ascii")) + 4096
+        self.last_input_metadata.update({
+            "preflight": "checked", "counted_input_tokens": total, "schema_token_allowance": margin,
+        })
+        if total + margin > self._input_token_limit:
+            failure = self._result_error(
+                "この動画区間はモデルの入力上限を超えています。区間を分けて解析します。",
+                code="GEMINI_INPUT_TOO_LARGE",
+            )
+            raise StudioInputTooLarge(str(failure), diagnostic=failure.diagnostic)
+
     async def generate(
+        self,
+        schema: type[ResponseT],
+        prompt: str,
+        video: Path | None,
+        fps: float,
+        reserve: Callable[[], None],
+        cancelled: Cancelled,
+    ) -> ResponseT:
+        reuploaded = False
+        while True:
+            try:
+                return await self._generate_once(schema, prompt, video, fps, reserve, cancelled)
+            except StudioAnalysisError as failure:
+                diagnostic = failure.diagnostic or {}
+                task = asyncio.current_task()
+                if diagnostic.get("http_status") != 404 or cancelled() or (task and task.cancelling()):
+                    raise
+                missing_file = (
+                    video is not None and self.last_input_metadata.get("transport") == "files"
+                    and (
+                        diagnostic.get("resource_kind") == "file"
+                        or diagnostic.get("file_check") == "not_found"
+                        or diagnostic.get("operation") == "processing"
+                    )
+                )
+                if missing_file and not reuploaded:
+                    reuploaded = True
+                    self._record_recovery({
+                        "type": "file_reupload", "operation": diagnostic.get("operation"),
+                        "http_status": 404, "code": diagnostic.get("code"),
+                    })
+                    continue
+                if diagnostic.get("operation") in {"count_tokens", "generate"}:
+                    try:
+                        recovered = await self._recover_model(diagnostic)
+                    except asyncio.CancelledError:
+                        recovered = False
+                    if recovered:
+                        continue
+                raise
+
+    async def _generate_once(
         self,
         schema: type[ResponseT],
         prompt: str,
@@ -345,10 +682,15 @@ class _GeminiBackend:
         uploaded = None
         uploaded_name = None
         self.operation = "prepare"
+        self.last_input_metadata = {
+            "requested_model": self.requested_model, "effective_model": self.model,
+            "input_type": "video" if video is not None else "text", "transport": "text",
+        }
         try:
             _check_cancelled(cancelled)
             await self.prepare()
             _check_cancelled(cancelled)
+            self.last_input_metadata["effective_model"] = self.model
             contents: list[Any] = []
             if video is not None:
                 self.operation = "upload"
@@ -358,55 +700,66 @@ class _GeminiBackend:
                         code="GEMINI_VIDEO_TOO_LARGE",
                     )
                 _check_cancelled(cancelled)
-                # Paths cause google-genai to put the basename in an ASCII HTTP
-                # header. A binary stream supports Japanese filenames without
-                # sending a local filename or holding the whole video in memory.
-                with video.open("rb") as stream:
-                    uploaded = await self.client.aio.files.upload(
-                        file=stream,
-                        config=self.types.UploadFileConfig(mime_type="video/mp4"),
-                    )
-                self.operation = "processing"
-                uploaded_name = getattr(uploaded, "name", None)
-                if not uploaded_name:
-                    raise self._result_error(
-                        "Geminiから送信済み動画の識別情報が返らず、読み込み状況を確認できませんでした。",
-                        code="GEMINI_FILE_REFERENCE_MISSING", uploaded=uploaded,
-                    )
-                deadline = time.monotonic() + 600
-                while str(getattr(uploaded.state, "value", uploaded.state)).upper() == "PROCESSING":
-                    _check_cancelled(cancelled)
-                    if time.monotonic() >= deadline:
-                        raise self._result_error(
-                            "動画の受信処理が時間内に完了しませんでした。途中結果は保存されています。",
-                            code="GEMINI_FILE_PROCESSING_TIMEOUT", retryable=True, uploaded=uploaded,
+                inline = await self._inline_video(video, prompt, schema)
+                if inline is not None:
+                    self.last_input_metadata["transport"] = "inline"
+                    # Send the actual prepared clip with the generation input.
+                    # There is no separate File URI that can expire or be lost.
+                    video_data = {"inline_data": self.types.Blob(data=inline, mime_type="video/mp4")}
+                else:
+                    self.last_input_metadata["transport"] = "files"
+                    # A stream keeps Japanese filenames out of ASCII upload
+                    # headers and does not hold large videos in memory.
+                    with video.open("rb") as stream:
+                        uploaded = await self.client.aio.files.upload(
+                            file=stream,
+                            config=self.types.UploadFileConfig(mime_type="video/mp4"),
                         )
-                    await asyncio.sleep(2)
-                    uploaded = await self.client.aio.files.get(name=uploaded_name)
-                state = str(getattr(uploaded.state, "value", uploaded.state)).upper()
-                if state == "FAILED":
-                    raise self._result_error(
-                        "Geminiが送信済み動画の読み込みに失敗しました。元動画と途中結果は保存されています。",
-                        code="GEMINI_FILE_PROCESSING_FAILED", uploaded=uploaded,
-                    )
-                if state != "ACTIVE":
-                    raise self._result_error(
-                        "Geminiに送った動画が解析可能な状態になっていません。元動画と途中結果は保存されています。",
-                        code="GEMINI_FILE_STATE_INVALID", uploaded=uploaded,
-                    )
-                if not uploaded.uri:
-                    raise self._result_error(
-                        "Geminiから動画の参照先が返らず、解析を開始できませんでした。",
-                        code="GEMINI_FILE_REFERENCE_MISSING", uploaded=uploaded,
-                    )
+                    self.operation = "processing"
+                    uploaded_name = getattr(uploaded, "name", None)
+                    if not uploaded_name:
+                        raise self._result_error(
+                            "Geminiから送信済み動画の識別情報が返らず、読み込み状況を確認できませんでした。",
+                            code="GEMINI_FILE_REFERENCE_MISSING", uploaded=uploaded,
+                        )
+                    deadline = time.monotonic() + 600
+                    while str(getattr(uploaded.state, "value", uploaded.state)).upper() == "PROCESSING":
+                        _check_cancelled(cancelled)
+                        if time.monotonic() >= deadline:
+                            raise self._result_error(
+                                "動画の受信処理が時間内に完了しませんでした。途中結果は保存されています。",
+                                code="GEMINI_FILE_PROCESSING_TIMEOUT", retryable=True, uploaded=uploaded,
+                            )
+                        await asyncio.sleep(2)
+                        uploaded = await self.client.aio.files.get(name=uploaded_name)
+                    state = str(getattr(uploaded.state, "value", uploaded.state)).upper()
+                    if state == "FAILED":
+                        raise self._result_error(
+                            "Geminiが送信済み動画の読み込みに失敗しました。元動画と途中結果は保存されています。",
+                            code="GEMINI_FILE_PROCESSING_FAILED", uploaded=uploaded,
+                        )
+                    if state != "ACTIVE":
+                        raise self._result_error(
+                            "Geminiに送った動画が解析可能な状態になっていません。元動画と途中結果は保存されています。",
+                            code="GEMINI_FILE_STATE_INVALID", uploaded=uploaded,
+                        )
+                    if not uploaded.uri:
+                        raise self._result_error(
+                            "Geminiから動画の参照先が返らず、解析を開始できませんでした。",
+                            code="GEMINI_FILE_REFERENCE_MISSING", uploaded=uploaded,
+                        )
+                    video_data = {"file_data": self.types.FileData(file_uri=uploaded.uri, mime_type="video/mp4")}
                 contents.append(
                     self.types.Part(
-                        file_data=self.types.FileData(file_uri=uploaded.uri, mime_type="video/mp4"),
+                        **video_data,
                         media_processing="STATIC",
                         video_metadata=self.types.VideoMetadata(fps=min(fps, 24.0)),
                     )
                 )
             contents.append(prompt)
+            await self._preflight_input(
+                contents, schema, has_video=video is not None, uploaded=uploaded, cancelled=cancelled,
+            )
             _check_cancelled(cancelled)
             self.operation = "generate"
             reserve()
@@ -466,26 +819,42 @@ class _GeminiBackend:
                     code="GEMINI_RESPONSE_EMPTY", response_issue="empty", finish_reason=finish_reason,
                 )
             try:
-                return schema.model_validate_json(text)
+                value = schema.model_validate_json(text)
             except (ValidationError, ValueError) as error:
                 raise self._result_error(
                     "AIの回答形式を確認できません。途中結果を残して停止しました。",
                     code="GEMINI_RESPONSE_INVALID", response_issue="invalid_json", finish_reason=finish_reason,
                 ) from error
+            if self.model not in self.models_used:
+                self.models_used.append(self.model)
+            self._live_generation_succeeded = True
+            self.last_input_metadata.update({
+                "effective_model": self.model,
+                "model_version": self._safe_model(getattr(response, "model_version", None)),
+                "recovery_events": [dict(event) for event in self.recovery_events],
+            })
+            return value
         except (asyncio.CancelledError, StudioAnalysisError):
             raise
         except Exception as error:
             # Only allowlisted diagnostic fields are persisted. Provider error
             # messages can contain credentials or request data and stay private.
+            if self.operation in {"count_tokens", "generate"} and gemini_input_limit_exceeded(error):
+                _, diagnostic = describe_gemini_error(error, operation=self.operation, model=self.model)
+                diagnostic["code"] = "GEMINI_INPUT_TOO_LARGE"
+                raise StudioInputTooLarge(
+                    "この動画区間はモデルの入力上限を超えています。区間を分けて解析します。",
+                    diagnostic=diagnostic,
+                ) from None
             checks = {}
-            if self.operation == "generate" and gemini_http_status(error) == 404:
+            if self.operation in {"generate", "count_tokens"} and gemini_http_status(error) == 404:
                 try:
-                    checks = await self._probe_missing_resource(error, uploaded)
+                    checks = await self._probe_missing_resource(error, uploaded, operation=self.operation)
                 except (asyncio.CancelledError, Exception):
                     # A diagnostic read (including its cancellation) must not
                     # replace the API failure that already occurred.
                     checks = {
-                        "resource_kind": gemini_resource_kind(error, operation="generate"),
+                        "resource_kind": gemini_resource_kind(error, operation=self.operation),
                         "model_check": "failed", "file_check": "failed" if uploaded else "not_applicable",
                     }
                 self._prepared = False
@@ -498,8 +867,9 @@ class _GeminiBackend:
                 try:
                     # Cleanup also runs after failed processing, parsing or cancellation.
                     await asyncio.wait_for(self.client.aio.files.delete(name=uploaded_name), timeout=20)
-                except BaseException:
-                    self.cleanup_warnings.append("Geminiへ送った一時動画の削除を確認できませんでした。")
+                except BaseException as cleanup_error:
+                    if gemini_http_status(cleanup_error) != 404:
+                        self.cleanup_warnings.append("Geminiへ送った一時動画の削除を確認できませんでした。")
 
     async def close(self) -> None:
         await self.client.aio.aclose()
@@ -523,12 +893,52 @@ class _Session:
         if backend_factory is not None:
             self.backend = backend_factory(settings, self.cache_dir)
         elif settings.provider == "gemini":
-            self.backend = _GeminiBackend(api_key, settings.model)
+            self.backend = _GeminiBackend(
+                api_key, settings.model, model_recovery=settings.gemini_model_recovery
+            )
         else:
             raise StudioAnalysisError("ChatGPTへのログインと接続設定が必要です。Geminiへ自動変更はしません。")
         self.progress = progress
         self.cancelled = cancelled
+        self.settings = settings
         self.last_input_metadata: dict = {}
+        self.models_used: list[str] = []
+        self.recovery_events: list[dict] = []
+
+    def _record_input(self, metadata: Any, *, cached: bool) -> None:
+        """Keep the model of each successful response, including resumed work.
+
+        The cache identity describes the user's requested model. A recovery can
+        use another model for an individual response, so that provenance belongs
+        to the response itself and must survive a restart.
+        """
+        self.last_input_metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        actual_model = self.last_input_metadata.get("effective_model")
+        if not isinstance(actual_model, str) or not actual_model.strip():
+            # Old caches predate per-response provenance. Their original
+            # requested model is known; a provider-side redirect is not.
+            actual_model = self.settings.model
+        if actual_model not in self.models_used:
+            self.models_used.append(actual_model)
+        events = self.last_input_metadata.get("recovery_events", [])
+        if isinstance(events, list):
+            for event in events:
+                if isinstance(event, dict) and event not in self.recovery_events:
+                    self.recovery_events.append(dict(event))
+        if cached:
+            restore = getattr(self.backend, "restore_cached_model", None)
+            if restore is not None:
+                restore(self.last_input_metadata)
+
+    def _progress_text(self, message: str, model: str | None = None) -> str:
+        if model is None:
+            model = getattr(self.backend, "actual_model", None)
+        if (
+            self.settings.provider == "gemini" and isinstance(model, str)
+            and model != self.settings.model.removeprefix("models/")
+        ):
+            return f"{message}（{model}を使用）"
+        return message
 
     async def request(
         self,
@@ -547,21 +957,25 @@ class _Session:
             try:
                 payload = json.loads(cache_path.read_text(encoding="utf-8"))
                 value = schema.model_validate(payload["result"])
-                metadata = payload.get("input_metadata", {})
-                self.last_input_metadata = metadata if isinstance(metadata, dict) else {}
-                await self.progress(f"{message}（保存済みの結果を再利用）", fraction)
+                self._record_input(payload.get("input_metadata", {}), cached=True)
+                await self.progress(self._progress_text(
+                    f"{message}（保存済みの結果を再利用）",
+                    self.last_input_metadata.get("effective_model", self.settings.model),
+                ), fraction)
                 return value, True
             except (OSError, ValueError, KeyError, TypeError):
                 # A corrupt cache must not be treated as successful analysis.
                 cache_path.unlink(missing_ok=True)
         if self.budget.count >= self.budget.limit:
             self.budget.reserve()  # raises the same actionable error without a model request
-        await self.progress(message, fraction)
+        await self.progress(self._progress_text(message), fraction)
         prepare = getattr(self.backend, "prepare", None)
         if prepare is not None:
             _check_cancelled(self.cancelled)
             await prepare()
             _check_cancelled(self.cancelled)
+            if self._progress_text(message) != message:
+                await self.progress(self._progress_text(message), fraction)
         video = await video_factory() if video_factory else None
         _check_cancelled(self.cancelled)
         task = asyncio.create_task(
@@ -577,10 +991,14 @@ class _Session:
                 if int(time.monotonic()) % 20 < 2:
                     operation = getattr(self.backend, "operation", None)
                     detail = GEMINI_OPERATIONS.get(operation, "AIの確認を待っています")
-                    await self.progress(f"{message}（{detail}）", fraction)
+                    await self.progress(self._progress_text(f"{message}（{detail}）"), fraction)
             value = await task
             metadata = getattr(self.backend, "last_input_metadata", {})
-            self.last_input_metadata = metadata if isinstance(metadata, dict) else {}
+            metadata = dict(metadata) if isinstance(metadata, dict) else {}
+            # This counter survives retries and restarts. It orders successful
+            # recovery caches even when a model later changes A -> B -> A.
+            metadata["model_call_count"] = self.budget.count
+            self._record_input(metadata, cached=False)
             _atomic_json(
                 cache_path,
                 {
@@ -589,6 +1007,8 @@ class _Session:
                     "input_metadata": self.last_input_metadata,
                 },
             )
+            if self._progress_text(message) != message:
+                await self.progress(self._progress_text(message), fraction)
             return value, False
         finally:
             if not task.done() and not task.cancelling():
@@ -630,7 +1050,9 @@ def plan_windows(duration: float, window_seconds: float, overlap_seconds: float)
     return windows
 
 
-def _convert_scan(response: _ScanResponse, window: Span, index: int) -> tuple[dict, list[str]]:
+def _convert_scan(
+    response: _ScanResponse, window: Span, index: int, *, event_prefix: str | None = None,
+) -> tuple[dict, list[str]]:
     events = []
     warnings = list(response.warnings)
     duration = window.end - window.start
@@ -640,7 +1062,7 @@ def _convert_scan(response: _ScanResponse, window: Span, index: int) -> tuple[di
             continue
         data = event.model_dump(exclude={"local_start", "local_end"})
         data.update(
-            event_id=f"event-{index:05d}-{number:03d}",
+            event_id=f"{event_prefix or f'event-{index:05d}'}-{number:03d}",
             start=window.start + event.local_start,
             end=window.start + event.local_end,
         )
@@ -792,11 +1214,237 @@ def rank_candidates(candidates: list[Candidate], maximum: int) -> list[Candidate
 def _analysis_settings(settings: StudioSettings) -> dict:
     # Changing only a budget/render option should allow useful cached work to resume.
     excluded = {"max_model_calls", "layout", "aspect_ratio", "review_export"}
+    # The default recovery policy can reuse successful pre-policy responses.
+    # Explicitly disabling recovery gets a distinct identity: never replay a
+    # response made by an alternate model when the user has forbidden that.
+    if settings.provider != "gemini" or settings.gemini_model_recovery:
+        excluded.add("gemini_model_recovery")
     # v0.2.1 was Gemini-only. Its unchanged prompts/results stay reusable after
     # upgrading, avoiding fresh API calls merely because provider was added.
     if settings.provider == "gemini":
         excluded.add("provider")
     return settings.model_dump(exclude=excluded)
+
+
+def _proposal_in_window(proposal: _Proposal, seeds: list[dict], window: Span) -> dict:
+    """Reference observations are hints; uploaded video time always starts at zero."""
+    data = proposal.model_dump(exclude={"event_ids"})
+    observations = []
+    duration = window.end - window.start
+    for event in seeds:
+        if event["start"] >= window.end or event["end"] <= window.start:
+            continue
+        start, end = event["start"] - window.start, event["end"] - window.start
+        item = {**event, "start": start, "end": end}
+        if start < 0 or end > duration:
+            item["attachment_overlap"] = {"start": max(0.0, start), "end": min(duration, end)}
+            item["outside_attachment"] = {"before": start < 0, "after": end > duration}
+        observations.append(item)
+    data["observations"] = observations
+    return data
+
+
+def _detail_record(
+    detail: _DetailResponse, window: Span, context: Span,
+) -> tuple[dict, list[str]]:
+    """Convert each observed time once into the common candidate-context clock."""
+    record = detail.model_dump()
+    offset = window.start - context.start
+    duration = window.end - window.start
+    issues = []
+    spans = []
+    previous_end = -1.0
+    for span in detail.segments:
+        if not 0 <= span.start < span.end <= duration or span.start < previous_end:
+            issues.append("詳細観察の区間に範囲外・逆順・重複の時刻があり、全場面の根拠を確認できません。")
+            continue
+        spans.append({"start": offset + span.start, "end": offset + span.end})
+        previous_end = span.end
+    evidence = []
+    for item in detail.evidence:
+        if not 0 <= item.time < duration or not item.description.strip():
+            issues.append("詳細観察の根拠に範囲外の時刻または空の内容があります。")
+            continue
+        converted_time = offset + item.time
+        if not any(span["start"] <= converted_time < span["end"] for span in spans):
+            issues.append("詳細観察の根拠が観察した場面の範囲に含まれていません。")
+            continue
+        evidence.append({**item.model_dump(), "time": converted_time})
+    record.update(
+        window_start=offset, window_end=window.end - context.start,
+        segments=spans, evidence=evidence, validation_warnings=list(dict.fromkeys(issues)),
+    )
+    return record, issues
+
+
+def _review_timeline(candidate: Candidate) -> list[dict]:
+    timeline = []
+    output_start = 0.0
+    for segment in candidate.segments:
+        output_end = output_start + segment.end - segment.start
+        timeline.append({"output_start": output_start, "output_end": output_end,
+                         "source_start": segment.start, "source_end": segment.end})
+        output_start = output_end
+    return timeline
+
+
+def _checked_review(response: _ReviewResponse, issues: list[str] | None = None) -> _ReviewResponse:
+    warnings = list(dict.fromkeys([*response.warnings, *(issues or [])]))
+    checks = (response.setup_visible, response.action_visible, response.result_visible,
+              response.framing_ok, response.continuity_ok)
+    status = response.status
+    if status == "passed" and (not all(checks) or warnings):
+        status = "needs_review"
+        warnings.append("完成動画の確認項目に未確認または問題があるため、自動合格にはしませんでした。")
+    return response.model_copy(update={"status": status, "warnings": list(dict.fromkeys(warnings))})
+
+
+async def _review_video(
+    session: _Session,
+    video: Path,
+    candidate: Candidate,
+    settings: StudioSettings,
+    *,
+    stage: str,
+    message: str,
+    fraction: float,
+) -> tuple[_ReviewResponse, dict]:
+    """Review the actual montage, including every seam, within input bounds."""
+    from .media import probe
+
+    info = await probe(video)
+    fps = min(info.fps, settings.detail_fps)
+    split_marker = session.cache_dir / f"{stage}-use-windows-v1.json"
+    if info.duration <= video_window_seconds(fps) and not split_marker.exists():
+        async def use_video() -> Path:
+            return video
+
+        try:
+            response, _ = await session.request(
+                stage, _ReviewResponse, review_prompt(settings, candidate, info.duration),
+                use_video, fps, message, fraction,
+            )
+            return _checked_review(response), dict(session.last_input_metadata)
+        except StudioInputTooLarge:
+            _atomic_json(split_marker, {"split": True})
+
+    parts = await request_video_windows(
+        session, source=video, context=Span(start=0, end=info.duration), fps=fps,
+        stage=f"{stage}-parts-v1", schema=_ReviewWindowResponse,
+        prompt=lambda window: review_window_prompt(
+            settings, candidate, info.duration, window.start, window.end, _review_timeline(candidate),
+        ),
+        message=message, fraction=fraction, overlap=10.0, force_split=split_marker.exists(),
+    )
+    observations = []
+    inputs = []
+    issues = []
+    all_evidence: list[dict] = []
+    for part, window, cached, metadata in parts:
+        evidence = []
+        for item in part.evidence:
+            if not 0 <= item.time < window.end - window.start or not item.description.strip():
+                issues.append("完成動画の部分確認に範囲外の根拠時刻または空の内容があります。")
+                continue
+            evidence.append({**item.model_dump(), "time": window.start + item.time})
+        observations.append({**part.model_dump(exclude={"evidence"}), "start": window.start,
+                             "end": window.end, "evidence": evidence})
+        all_evidence.extend(evidence)
+        issues.extend(part.warnings)
+        if not part.framing_ok:
+            issues.append("完成動画の一部で、必要な内容が画角に収まることを確認できません。")
+        if not part.continuity_ok:
+            issues.append("完成動画の一部で、動作や説明のつながりを確認できません。")
+        inputs.append({"start": window.start, "end": window.end, "cached": cached, "input": metadata})
+    beginning = next((part for part, window, _, _ in parts if window.start == 0), None)
+    ending = next((part for part, window, _, _ in reversed(parts) if window.end == info.duration), None)
+    if beginning is None or not beginning.opening_clear:
+        issues.append("実際につないだ動画の冒頭で必要な前提を確認できません。")
+    if ending is None or not ending.ending_clear:
+        issues.append("実際につないだ動画の末尾で結果と必要な余韻を確認できません。")
+    phases = {phase: [item["time"] for item in all_evidence if item["phase"] == phase]
+              for phase in ("setup", "action", "result")}
+    if not all(phases.values()) or not any(
+        setup <= action <= result and setup < result
+        for setup in phases["setup"] for action in phases["action"] for result in phases["result"]
+    ):
+        issues.append("実際につないだ動画で、準備→動作→結果の根拠と時間順が揃っていません。")
+    response, _ = await session.request(
+        f"{stage}-merge-v1", _ReviewResponse,
+        review_merge_prompt(settings, candidate, info.duration, observations),
+        None, fps, "確認した映像全体のつながりを整理しています", fraction,
+    )
+    metadata = {"input_type": "windowed_video", "duration": info.duration, "fps": fps,
+                "windows": inputs, "merge": dict(session.last_input_metadata)}
+    return _checked_review(response, issues), metadata
+
+
+async def _detail_in_windows(
+    session: _Session,
+    source: Path,
+    context: Span,
+    source_duration: float,
+    fps: float,
+    settings: StudioSettings,
+    theme: str,
+    proposal: _Proposal,
+    seeds: list[dict],
+    candidate_id: str,
+    message: str,
+    fraction: float,
+    *,
+    force_split: bool = False,
+) -> tuple[Candidate, list[str]]:
+    from .media import make_analysis_montage
+
+    parts = await request_video_windows(
+        session, source=source, context=context, fps=fps,
+        stage=f"detail-{candidate_id}-observe-v1", schema=_DetailResponse,
+        prompt=lambda window: detail_window_prompt(
+            settings, window.end - window.start, theme, _proposal_in_window(proposal, seeds, window),
+        ),
+        message=message, fraction=fraction, force_split=force_split,
+    )
+    records = []
+    issues = []
+    notes = []
+    for part, window, _, metadata in parts:
+        record, record_issues = _detail_record(part, window, context)
+        records.append(record)
+        issues.extend(record_issues)
+        note = _image_input_note(metadata, settings.detail_fps)
+        if note:
+            notes.append(f"候補「{proposal.title}」の再確認 {window.start:g}〜{window.end:g}秒: " + note)
+    detail, _ = await session.request(
+        f"detail-{candidate_id}-merge-v1", _DetailResponse,
+        detail_merge_prompt(settings, context.end - context.start, theme,
+                            proposal.model_dump(exclude={"event_ids"}), records),
+        None, fps, "全区間で確認した準備・動作・結果をつないでいます", fraction,
+    )
+    observed_evidence = [item for record in records for item in record["evidence"]]
+    for evidence in detail.evidence:
+        if not any(item["phase"] == evidence.phase and abs(item["time"] - evidence.time) <= 0.001
+                   for item in observed_evidence):
+            issues.append("統合候補の根拠に、詳細観察で確認されていない時刻または段階が含まれています。")
+    if issues:
+        detail = detail.model_copy(update={"missing_context": list(dict.fromkeys([*detail.missing_context, *issues]))})
+    candidate = gate_candidate(detail, context, source_duration, settings, candidate_id)
+    duration = sum(segment.end - segment.start for segment in candidate.segments)
+    if candidate.segments and settings.min_seconds <= duration <= settings.max_seconds:
+        montage = session.cache_dir / f"detail-{candidate_id}-montage-v1.mp4"
+        await session.progress("選んだ場面を実際につなぎ、前提と結果が残るか確認しています", fraction)
+        await make_analysis_montage(source, montage, candidate, settings)
+        review, _ = await _review_video(
+            session, montage, candidate, settings, stage=f"detail-{candidate_id}-coherence-v1",
+            message="つないだ映像の準備・動作・結果を確認しています", fraction=fraction,
+        )
+        if review.status != "passed":
+            candidate.warnings = list(dict.fromkeys([
+                *candidate.warnings, "つないだ映像の確認: " + review.reason, *review.warnings,
+            ]))
+            candidate.status = "needs_review"
+            candidate.complete = False
+    return candidate, notes
 
 
 async def analyze_video(
@@ -835,37 +1483,30 @@ async def analyze_video(
     try:
         for index, window in enumerate(windows):
             _check_cancelled(cancelled)
-            output = session.cache_dir / f"scan-{index:05d}.mp4"
-
-            async def make_scan(w: Span = window, path: Path = output) -> Path:
-                return await make_analysis_clip(source, path, w.start, w.end, min(info.fps, settings.scan_fps))
-
-            response, cached = await session.request(
-                f"scan-{index:05d}",
-                _ScanResponse,
-                scan_prompt(settings, window.end - window.start, index, len(windows)),
-                make_scan,
-                min(info.fps, settings.scan_fps),
-                f"全編を確認しています {index + 1}/{len(windows)}区間",
-                0.05 + 0.45 * index / len(windows),
+            parts = await request_video_windows(
+                session, source=source, context=window, fps=min(info.fps, settings.scan_fps),
+                stage=f"scan-{index:05d}", schema=_ScanResponse,
+                prompt=lambda part, original=window, number=index: (
+                    scan_prompt(settings, part.end - part.start, number, len(windows))
+                    + ("\n入力上限に合わせ、この区間をさらに分割しています。前後も重なり付きで確認します。"
+                       if part != original else "")
+                ),
+                message=f"全編を確認しています {index + 1}/{len(windows)}区間",
+                fraction=0.05 + 0.45 * index / len(windows), overlap=settings.overlap_seconds,
+                preserve_single_stage=True,
             )
-            scan, scan_warnings = _convert_scan(response, window, index)
-            scans.append(scan)
-            warnings.extend(scan_warnings)
-            note = _image_input_note(session.last_input_metadata, settings.scan_fps)
-            if note:
-                warnings.append(f"全編確認 {index + 1}/{len(windows)}: " + note)
-            coverage.append(
-                {
-                    "start": window.start,
-                    "end": window.end,
-                    "fps": min(info.fps, settings.scan_fps),
-                    "status": "analyzed",
-                    "cached": cached,
-                    "provider": settings.provider,
-                    "input": session.last_input_metadata,
-                }
-            )
+            for response, part, cached, metadata in parts:
+                prefix = None if part == window else f"event-{index:05d}-{_digest(part.model_dump())[:12]}"
+                scan, scan_warnings = _convert_scan(response, part, index, event_prefix=prefix)
+                scans.append(scan)
+                warnings.extend(scan_warnings)
+                note = _image_input_note(metadata, settings.scan_fps)
+                if note:
+                    warnings.append(f"全編確認 {part.start:g}〜{part.end:g}秒: " + note)
+                coverage.append(
+                    {"start": part.start, "end": part.end, "fps": min(info.fps, settings.scan_fps),
+                     "status": "analyzed", "cached": cached, "provider": settings.provider, "input": metadata}
+                )
         synthesis, _ = await session.request(
             "theme",
             _SynthesisResponse,
@@ -900,29 +1541,36 @@ async def analyze_video(
             )
             candidate_id = _candidate_id(source_hash, proposal.event_ids)
             output = session.cache_dir / f"detail-{candidate_id}.mp4"
+            fps = min(info.fps, settings.detail_fps)
+            split_marker = session.cache_dir / f"detail-{candidate_id}-use-windows-v1.json"
+            message = f"準備・動作・結果を詳しく確認しています {index + 1}/{len(proposals)}候補"
+            fraction = 0.57 + 0.38 * index / max(1, len(proposals))
 
             async def make_detail(w: Span = context, path: Path = output) -> Path:
-                return await make_analysis_clip(source, path, w.start, w.end, min(info.fps, settings.detail_fps))
+                return await make_analysis_clip(source, path, w.start, w.end, fps)
 
             # Convert proposal references to LOCAL time for the detail model as well.
-            local_proposal = proposal.model_dump(exclude={"event_ids"})
-            local_proposal["observations"] = [
-                {**event, "start": event["start"] - context.start, "end": event["end"] - context.start}
-                for event in seeds
-            ]
-            detail, _ = await session.request(
-                "detail-" + candidate_id,
-                _DetailResponse,
-                detail_prompt(settings, context.end - context.start, synthesis.theme, local_proposal),
-                make_detail,
-                min(info.fps, settings.detail_fps),
-                f"準備・動作・結果を詳しく確認しています {index + 1}/{len(proposals)}候補",
-                0.57 + 0.38 * index / max(1, len(proposals)),
+            if context.end - context.start <= video_window_seconds(fps) and not split_marker.exists():
+                try:
+                    detail, _ = await session.request(
+                        "detail-" + candidate_id, _DetailResponse,
+                        detail_prompt(settings, context.end - context.start, synthesis.theme,
+                                      _proposal_in_window(proposal, seeds, context)),
+                        make_detail, fps, message, fraction,
+                    )
+                    note = _image_input_note(session.last_input_metadata, settings.detail_fps)
+                    if note:
+                        warnings.append(f"候補「{proposal.title}」の再確認: " + note)
+                    candidates.append(gate_candidate(detail, context, info.duration, settings, candidate_id))
+                    continue
+                except StudioInputTooLarge:
+                    _atomic_json(split_marker, {"split": True})
+            candidate, notes = await _detail_in_windows(
+                session, source, context, info.duration, fps, settings, synthesis.theme,
+                proposal, seeds, candidate_id, message, fraction, force_split=split_marker.exists(),
             )
-            note = _image_input_note(session.last_input_metadata, settings.detail_fps)
-            if note:
-                warnings.append(f"候補「{proposal.title}」の再確認: " + note)
-            candidates.append(gate_candidate(detail, context, info.duration, settings, candidate_id))
+            candidates.append(candidate)
+            warnings.extend(notes)
         ranked = rank_candidates(candidates, settings.max_clips)
         if not any(candidate.status == "accepted" for candidate in ranked):
             warnings.append("自動採用できる候補はありませんでした。要確認の理由を確認してください。")
@@ -938,6 +1586,8 @@ async def analyze_video(
             warnings=list(dict.fromkeys(warnings)),
             coverage=coverage,
             model_calls=session.budget.count,
+            models_used=list(session.models_used),
+            recovery_events=list(session.recovery_events),
         )
         _atomic_json(work_dir / "analysis-report.json", report.model_dump())
         await progress("候補と、採用・要確認の理由をまとめました", 1.0)
@@ -972,15 +1622,18 @@ async def review_export(
     _check_cancelled(cancelled)
     video = Path(video).resolve()
     work_dir = Path(work_dir)
-    info = await probe(video)
+    await probe(video)
     fingerprint = await asyncio.to_thread(_file_hash, video, cancelled)
+    excluded_settings = {"max_model_calls"}
+    if settings.provider == "gemini":
+        excluded_settings.add("provider")
+    if settings.provider != "gemini" or settings.gemini_model_recovery:
+        excluded_settings.add("gemini_model_recovery")
     identity = _digest(
         {
             "export": fingerprint,
             "candidate": candidate.model_dump(),
-            "settings": settings.model_dump(
-                exclude={"max_model_calls", "provider"} if settings.provider == "gemini" else {"max_model_calls"}
-            ),
+            "settings": settings.model_dump(exclude=excluded_settings),
             "version": PROMPT_VERSION,
             **({"input_version": _input_version(settings)} if settings.provider == "chatgpt" else {}),
         }
@@ -988,32 +1641,15 @@ async def review_export(
     session = _Session(work_dir, identity, settings, api_key, progress, cancelled, backend_factory)
     before = session.budget.count
     try:
-
-        async def use_export() -> Path:
-            return video
-
-        response, _ = await session.request(
-            "export-review",
-            _ReviewResponse,
-            review_prompt(settings, candidate, info.duration),
-            use_export,
-            min(info.fps, settings.detail_fps),
-            "書き出した動画の画角・始まり・結果を確認しています",
-            0.95,
+        response, input_metadata = await _review_video(
+            session, video, candidate, settings, stage="export-review",
+            message="書き出した動画の画角・始まり・結果を確認しています", fraction=0.95,
         )
         warnings = list(response.warnings) + session.backend.cleanup_warnings
-        checks = (
-            response.setup_visible,
-            response.action_visible,
-            response.result_visible,
-            response.framing_ok,
-            response.continuity_ok,
-        )
         status = response.status
-        if status == "passed" and (not all(checks) or warnings):
+        if status == "passed" and warnings:
             status = "needs_review"
-            warnings.append("完成動画の確認項目に未確認または問題があるため、自動合格にはしませんでした。")
-        note = _image_input_note(session.last_input_metadata, settings.detail_fps)
+        note = _image_input_note(input_metadata, settings.detail_fps)
         if note:
             warnings.append(note)
         result = {
@@ -1022,7 +1658,10 @@ async def review_export(
             "warnings": list(dict.fromkeys(warnings)),
             "model_calls": session.budget.count - before,
             "total_model_calls": session.budget.count,
-            "input": session.last_input_metadata,
+            "input": input_metadata,
+            "model": session.last_input_metadata.get("effective_model") or settings.model,
+            "models_used": list(session.models_used),
+            "recovery_events": list(session.recovery_events),
         }
         _atomic_json(session.cache_dir / "review-result.json", result)
         return result

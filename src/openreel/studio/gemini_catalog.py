@@ -31,11 +31,10 @@ class _VideoModel:
 # Structured outputs support. No capability is inferred from a name substring.
 # https://aistudio.google.com/docs/deprecations
 # https://aistudio.google.com/api-reference/api-versions
-# The order is a deterministic new-job recommendation order, never a fallback
-# during an existing job. 3.6 remains available for production; 3.1 Pro is still
-# a preview and its label preserves that distinction. Retired/rerouted aliases
-# (2.5, 3.5 Flash, 3.7 Flash), specialized models, and unknown future IDs are not
-# auto-selected. Add a future model only after checking its current model card.
+# The order is a deterministic new-job recommendation order. Automatic recovery
+# uses the smaller, explicit Flash allowlist below, never an inferred family or
+# a preview/Pro model. 3.1 Pro preserves its preview label. Rerouted aliases are
+# not listed as new choices. Add a future model only after checking its card.
 _VIDEO_MODELS = (
     _VideoModel(
         "gemini-3.8-flash", "Gemini 3.8 Flash",
@@ -67,6 +66,25 @@ _VIDEO_MODELS = (
     ),
 )
 _BY_ID = {model.id: model for model in _VIDEO_MODELS}
+
+# Only migrations already in effect on 2026-12-05 belong here. These exact
+# endpoints now route to the replacements according to Google's table above.
+# 2.5 Flash-Lite is NOT deprecated: its account-usage restriction is handled by
+# bounded recovery after an actual 404, not by pretending it has an alias.
+# 4 Argon's December 15 migration is not effective yet and is also excluded.
+_OFFICIAL_REPLACEMENTS = {
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+}
+_RECOVERY_MODELS = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+
+
+def canonical_gemini_model(model: str) -> str:
+    """Resolve Google's already-active aliases without guessing a replacement."""
+    identifier = model.strip().removeprefix("models/")
+    return _OFFICIAL_REPLACEMENTS.get(identifier, identifier)
 
 
 def _read(item: Any, name: str, rest_name: str | None = None) -> Any:
@@ -114,3 +132,20 @@ def recommend_gemini_model(found: Iterable[Mapping[str, Any]], preferred: str | 
     if preference is not None and preference in available:
         return preference
     return next((model.id for model in _VIDEO_MODELS if model.id in available), None)
+
+
+def gemini_recovery_model(
+    found: Iterable[Mapping[str, Any]], *, excluded: Iterable[str] = (), preferred: str | None = None,
+) -> str | None:
+    """Choose one documented Flash from this account's filtered API catalog.
+
+    Callers must bound recovery to one alternate and count each real inference
+    request. This function never treats Models.list as proof of generation
+    permission, nor substitutes a higher-tier or different-provider model.
+    """
+    available = {_model_id(item.get("id")) for item in found if isinstance(item, Mapping)} - {None}
+    blocked = {canonical_gemini_model(model) for model in excluded}
+    preference = canonical_gemini_model(preferred) if preferred is not None else None
+    if preference in _RECOVERY_MODELS and preference in available and preference not in blocked:
+        return preference
+    return next((model for model in _RECOVERY_MODELS if model in available and model not in blocked), None)

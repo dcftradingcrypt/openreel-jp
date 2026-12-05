@@ -40,6 +40,11 @@ def arguments() -> argparse.ArgumentParser:
         "--model",
         help="Geminiモデルを明示変更。同じ動画・作業IDで必要な内容を確認し直します（累計呼出し数は保持）",
     )
+    for command in (run, resume):
+        command.add_argument(
+            "--model-recovery", action=argparse.BooleanOptionalAction, default=None,
+            help="Geminiの公式移行先を使い、404時は対応Flashへ一度だけ切替（新規は有効、料金はモデルで変動）",
+        )
     sub.add_parser("doctor", help="起動に必要な環境を確認する")
     return parser
 
@@ -51,7 +56,10 @@ async def run_job(args) -> int:
     manager = JobManager(args.data_dir)
     try:
         if args.command == "resume":
-            job = manager.resume(args.job_id, max_model_calls=args.max_model_calls, model=args.model)
+            job = manager.resume(
+                args.job_id, max_model_calls=args.max_model_calls, model=args.model,
+                gemini_model_recovery=getattr(args, "model_recovery", None),
+            )
         else:
             data = (
                 json.loads(args.settings.read_text(encoding="utf-8"))
@@ -66,6 +74,8 @@ async def run_job(args) -> int:
                 }
             )
             settings = StudioSettings.model_validate(data)
+            if getattr(args, "model_recovery", None) is not None:
+                settings = settings.model_copy(update={"gemini_model_recovery": args.model_recovery})
             source = args.source
             job = (
                 manager.create(settings, url=source)

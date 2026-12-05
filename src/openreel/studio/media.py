@@ -207,7 +207,12 @@ async def make_analysis_clip(source: Path, output: Path, start: float, end: floa
     command = _ffmpeg() + ["-ss", _seconds(start), "-t", _seconds(end - start), "-i", info.path,
                           "-map", f"0:{inspection.video_index}"]
     if inspection.audio_index is not None:
-        command += ["-map", f"0:{inspection.audio_index}"]
+        command += [
+            "-map", f"0:{inspection.audio_index}", "-af",
+            f"atrim=start=0:duration={_seconds(end - start)},"
+            "aresample=48000:async=1:first_pts=0,"
+            f"apad=whole_dur={_seconds(end - start)},atrim=duration={_seconds(end - start)}",
+        ]
     command += ["-vf", _SQUARE_PIXELS + ",scale=w='min(1280,iw)':h='min(720,ih)'"
                 f":force_original_aspect_ratio=decrease:force_divisible_by=2,fps={effective_fps:.9f}:round=up",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
@@ -216,6 +221,14 @@ async def make_analysis_clip(source: Path, output: Path, start: float, end: floa
     try:
         await _run_command(command, timeout=max(120, min(3600, (end - start) * 10)), label="解析用動画の作成")
         result = await probe(temporary)
+        # A sparse proxy may extend by one output frame at its tail. Anything
+        # beyond that would invalidate the local-to-source timestamp mapping.
+        tolerance = max(0.05, 1 / effective_fps + 0.01)
+        if abs(result.duration - (end - start)) > tolerance:
+            raise MediaError(
+                f"解析用動画の長さが一致しません（予定 {end - start:.3f} 秒、"
+                f"実際 {result.duration:.3f} 秒）。この区間は解析へ送信しませんでした。"
+            )
         if result.has_audio != info.has_audio:
             raise MediaError("解析用動画の音声を保持できませんでした。")
         os.replace(temporary, output)
@@ -270,23 +283,26 @@ async def render_candidate(source: Path, output: Path, candidate: Candidate, set
     except KeyError as exc:
         raise MediaError("画面の比率は 9:16・16:9・1:1 から選んでください。") from exc
     frame_rate = 60 if info.fps > 30.5 else 30
-    base = spans[0][0]
     filters: list[str] = []
     for index, (start, end) in enumerate(spans):
-        filters.append(f"[0:{inspection.video_index}]trim=start={_seconds(start - base)}:end={_seconds(end - base)},"
+        # Each input is independently sought to its selected source interval.
+        # Its clock already starts at zero; subtracting source time again here
+        # would lose the picture or move delayed audio ahead of its action.
+        filters.append(f"[{index}:{inspection.video_index}]trim=start=0:duration={_seconds(end - start)},"
                        f"setpts=PTS-STARTPTS,{_SQUARE_PIXELS},fps={frame_rate},format=yuv420p[part{index}]")
         filters.append(_layout_filter(settings.layout, width, height, index))
         if inspection.audio_index is not None:
-            filters.append(f"[0:{inspection.audio_index}]atrim=start={_seconds(start - base)}:"
-                           f"end={_seconds(end - base)},"
-                           f"asetpts=PTS-{_seconds(start - base)}/TB,aresample=48000:async=1:first_pts=0,"
+            filters.append(f"[{index}:{inspection.audio_index}]atrim=start=0:duration={_seconds(end - start)},"
+                           "asetpts=PTS,aresample=48000:async=1:first_pts=0,"
                            f"apad=whole_dur={_seconds(end - start)},atrim=duration={_seconds(end - start)}[a{index}]")
     inputs = "".join(f"[v{index}]" + (f"[a{index}]" if info.has_audio else "") for index in range(len(spans)))
     filters.append(f"{inputs}concat=n={len(spans)}:v=1:a={int(info.has_audio)}[video]"
                    + ("[audio]" if info.has_audio else ""))
     output, temporary = _output_paths(source, output)
-    command = _ffmpeg() + ["-ss", _seconds(base), "-t", _seconds(spans[-1][1] - base), "-i", info.path,
-                          "-filter_complex", ";".join(filters), "-map", "[video]"]
+    command = _ffmpeg()
+    for start, end in spans:
+        command += ["-threads", "2", "-ss", _seconds(start), "-t", _seconds(end - start), "-i", info.path]
+    command += ["-filter_complex", ";".join(filters), "-map", "[video]"]
     if info.has_audio:
         command += ["-map", "[audio]", "-c:a", "aac", "-b:a", "192k"]
     command += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
@@ -330,3 +346,17 @@ async def render_candidate(source: Path, output: Path, candidate: Candidate, set
         }
     finally:
         temporary.unlink(missing_ok=True)
+
+
+async def make_analysis_montage(
+    source: Path, output: Path, candidate: Candidate, settings: StudioSettings,
+) -> Path:
+    """Join the chosen real source ranges while preserving the complete picture.
+
+    This checks story continuity before auto-accepting a long-context proposal.
+    The user's final crop and layout are checked separately on the final export.
+    """
+    await render_candidate(
+        source, output, candidate, settings.model_copy(update={"layout": "fit", "aspect_ratio": "16:9"}),
+    )
+    return Path(output)

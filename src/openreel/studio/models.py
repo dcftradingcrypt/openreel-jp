@@ -22,6 +22,7 @@ class StudioSettings(StudioModel):
     mode: Literal["visual", "speech", "mixed"] = "visual"
     instructions: str = Field(default="", max_length=12000)
     model: str = Field(default=DEFAULT_GEMINI_MODEL, min_length=1, max_length=200)
+    gemini_model_recovery: bool = True
     min_seconds: float = Field(default=8, gt=0, le=180)
     max_seconds: float = Field(default=60, gt=0, le=180)
     max_clips: int = Field(default=3, ge=1, le=8)
@@ -105,3 +106,5 @@ class AnalysisReport(StudioModel):
     warnings: list[str] = Field(default_factory=list)
     coverage: list[dict] = Field(default_factory=list)
     model_calls: int = Field(default=0, ge=0)
+    models_used: list[str] = Field(default_factory=list)
+    recovery_events: list[dict] = Field(default_factory=list)

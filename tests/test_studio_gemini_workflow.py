@@ -13,6 +13,7 @@ import httpx
 import pytest
 from google import genai
 
+from openreel.studio import analysis
 from openreel.studio.app import create_app
 from openreel.studio.gemini_catalog import DEFAULT_GEMINI_MODEL
 
@@ -127,6 +128,9 @@ async def test_gemini_404_recovers_same_job_then_all_four_analysis_stages_and_re
         return client
 
     monkeypatch.setattr(genai, "Client", build_client)
+    # This existing workflow checks explicit model replacement and the Files
+    # transport. Automatic recovery and inline input are separate choices.
+    monkeypatch.setattr(analysis._GeminiBackend, "_INLINE_VIDEO_MAX_BYTES", 0)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     app = create_app(tmp_path / "data")
@@ -142,7 +146,8 @@ async def test_gemini_404_recovers_same_job_then_all_four_analysis_stages_and_re
                 assert [item["id"] for item in models["models"]] == [DEFAULT_GEMINI_MODEL]
                 response = await client.post("/api/jobs", json={
                     "input_path": str(source), "settings": {
-                        "provider": "gemini", "model": "gemini-2.5-flash", "min_seconds": 8,
+                        "provider": "gemini", "model": "gemini-2.5-flash", "gemini_model_recovery": False,
+                        "min_seconds": 8,
                         "max_seconds": 15, "max_clips": 1, "scan_fps": 1, "detail_fps": 4,
                     },
                 })

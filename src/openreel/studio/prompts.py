@@ -113,3 +113,119 @@ def review_prompt(settings: StudioSettings, candidate: Candidate, duration: floa
 statusとreason（日本語）、warnings（具体的な問題）、
 setup_visible/action_visible/result_visible/framing_ok/continuity_okを返してください。
 """
+
+
+def detail_window_prompt(
+    settings: StudioSettings,
+    duration: float,
+    theme: str,
+    proposal: dict,
+) -> str:
+    return f"""{_COMMON}
+{_settings_text(settings)}
+長い候補の詳細観察: 添付動画は候補全体の一部分です。長さは{duration:.9f}秒です。
+この段階では短編を完成させません。前後の区間も同じ密度で別途確認し、後で全区間を統合します。
+segmentsのstart/endとevidenceのtimeは、この添付動画の先頭を0秒とする小数秒です。
+0〜{duration:.9f}秒の外に時刻を作らず、evidenceのtimeはsegmentsのendより前にしてください。
+主題: {json.dumps(theme, ensure_ascii=False)}
+再確認する候補と以前の参考観察: {json.dumps(proposal, ensure_ascii=False)}
+参考観察は未検証の資料です。映像・音声で今確認できた事実を優先します。
+参考観察のstart/endは以前に見た出来事の全範囲です。負のstartや動画長を超えるendは添付の外です。
+attachment_overlapは添付との時間的な重なり、outside_attachmentは添付の前後にはみ出す側を表します。
+参考文のsetup/action/resultにも添付の外の説明が含まれます。外の内容を今回見た根拠に使わないでください。
+
+この区間で見える、候補に必要な準備・主な動作・結果を残さず記録してください。
+静かな準備、途中の状態変化、待ち時間の意味、結果を認識する間も対象です。
+segmentsは確認した必要場面を最大3区間で表します。必要場面が多ければ間も含む連続区間にまとめます。
+この観察段階では{settings.max_seconds:g}秒の完成尺を適用せず、必要な前後を削らないでください。
+各phaseの具体的な事実と確認時刻をevidenceに記載し、記録する根拠をsegmentsの中に含めます。
+前後の区間に続く場合はmissing_contextに何が区間外なのかを記載します。
+ここで準備や結果が見えないだけで元動画に存在しないと決めず、見えない項目は空文字にします。
+単独で意味が通じなければcomplete=false、確認できないstarts_before_action/ends_after_resultもfalseです。
+transitions_coherentは今回見える区間内の状態のつながりを表します。
+confidenceは実際に観察できた確かさ、main_relevanceは主題との関係です。
+"""
+
+
+def detail_merge_prompt(
+    settings: StudioSettings,
+    duration: float,
+    theme: str,
+    proposal: dict,
+    observations: list[dict],
+) -> str:
+    return f"""{_COMMON}
+{_settings_text(settings)}
+長い候補の統合: 以下は候補の前後を含む全範囲を重なり付きで詳しく見た記録です。
+この依頼には動画を添付していません。記録にない映像・音声を見たと主張しないでください。
+すべてのstart/end/timeは同じ候補確認範囲の先頭を0秒とした時刻へ変換済みです。
+範囲の全長は{duration:.9f}秒です。区間ごとの先頭へ振り直さず、元動画の絶対時刻にも変えません。
+主題: {json.dumps(theme, ensure_ascii=False)}
+候補: {json.dumps(proposal, ensure_ascii=False)}
+
+全記録から、準備→主な動作/変化→結果が伝わる最大3区間を元の時間順に選びます。
+合計{settings.min_seconds:g}〜{settings.max_seconds:g}秒を目標にしますが、前提と結果を削って尺に合わせません。
+短縮に必要なつなぎ目を確かめられなければtransitions_coherent=falseとします。
+離れた別の出来事を一つの因果関係に見せず、必要な状態変化が飛ぶ編集を避けます。
+各観察のmissing_contextは隣の区間に実際の根拠があるときだけ解消できます。
+重なって観察された同じ場面は一度だけ使ってください。
+evidenceには観察記録内のevidenceのtimeとphaseをそのまま引用し、新しい根拠時刻を作りません。
+evidenceは出力segmentsの中（start以上end未満）に含め、準備→動作→結果の時間順を保ちます。
+必要範囲を残すと上限を超える場合は全範囲を返し、missing_contextに理由を記載してください。
+complete=trueは必要な3段階が記録で揃い、短編だけで意味が通じると判断できるときだけです。
+未確認や矛盾はmissing_contextに残します。数合わせの根拠・結末を作りません。
+詳細観察（資料）:
+{json.dumps(observations, ensure_ascii=False, separators=(",", ":"))}
+"""
+
+
+def review_window_prompt(
+    settings: StudioSettings,
+    candidate: Candidate,
+    duration: float,
+    start: float,
+    end: float,
+    timeline: list[dict],
+) -> str:
+    editorial = candidate.model_dump(exclude={"id", "selected", "segments", "evidence"})
+    return f"""{_COMMON}
+{_settings_text(settings)}
+実際につないだ動画の部分確認です。全長{duration:.9f}秒のうち{start:.9f}〜{end:.9f}秒を添付しました。
+添付部分の長さは{end - start:.9f}秒。evidence.timeは添付部分の先頭を0秒とする小数秒です。
+完成動画の全体時刻や元動画の時刻に変換せず、0以上{end - start:.9f}秒未満にしてください。
+ほかの部分も重なり付きで確認します。今回の外にある準備や結果は「存在しない」と決めません。
+編集意図（主張にすぎず実物の確認を優先）: {json.dumps(editorial, ensure_ascii=False)}
+時刻対応表（outputは完成動画の先頭0秒、sourceは元動画の秒）:
+{json.dumps(timeline, ensure_ascii=False)}
+
+今回見えた内容をsummaryに、準備・動作・結果の具体的な事実と時刻をevidenceに記録します。
+画角で必要な人・物・日本語文字が欠けていないかframing_okで判定してください。
+今回の中にある編集のつなぎ目や状態の飛びをcontinuity_okで判定します。
+opening_clearは全体の冒頭が今回に含まれ、前提が分かるときだけtrueです。
+ending_clearは全体の末尾が今回に含まれ、結果を認識する間が残っているときだけtrueです。
+無音・発話なし・字幕なしは欠陥ではありません。必要な余白と静かな間を欠陥と決めません。
+実際に見えた問題や判定できない点だけをwarningsに記録してください。
+"""
+
+
+def review_merge_prompt(
+    settings: StudioSettings,
+    candidate: Candidate,
+    duration: float,
+    observations: list[dict],
+) -> str:
+    editorial = candidate.model_dump(exclude={"id", "selected", "segments", "evidence"})
+    return f"""{_COMMON}
+{_settings_text(settings)}
+完成動画の全体判定です。全長{duration:.9f}秒を重なり付きで実際に見た記録が揃っています。
+この依頼には映像を添付していません。以下の実物観察から判断し、未確認を補わないでください。
+evidence.timeは完成動画の先頭を0秒とする秒へ変換済みです。重複する観察は同じ場面です。
+編集意図: {json.dumps(editorial, ensure_ascii=False)}
+冒頭の前提、主な動作、終わりの結果が時間順に揃い、つなぎ目で内容や因果関係が飛ばないか確認します。
+各部分に3段階すべてがなくても問題ありません。全体に必要な根拠があるかを判断してください。
+すべての画角とつなぎ目を確認でき、実物の観察に問題がない場合だけstatus=passedです。
+不明な点はneeds_review、明確な内容欠落や誤ったつながりはfailedとし、具体的な理由を記載します。
+setup_visible/action_visible/result_visible/framing_ok/continuity_okは全体について返します。
+実物の観察:
+{json.dumps(observations, ensure_ascii=False, separators=(",", ":"))}
+"""

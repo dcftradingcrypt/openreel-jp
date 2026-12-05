@@ -1,3 +1,3 @@
 """Japanese content-first edition of OpenReel."""
 
-__version__ = "0.3.5"
+__version__ = "0.3.6"

@@ -14,6 +14,7 @@ GEMINI_OPERATIONS = {
     "model_check": "モデルの利用情報の確認",
     "upload": "動画の送信",
     "processing": "Google側での動画の読み込み",
+    "count_tokens": "動画区間の入力上限の確認",
     "generate": "AIによる内容の確認",
     "response": "AIの回答の読み取り",
     "unknown": "処理",
@@ -75,6 +76,28 @@ def gemini_http_status(error: BaseException) -> int | None:
         if isinstance(value, str) and re.fullmatch(r"[1-5][0-9]{2}", value):
             return int(value)
     return None
+
+
+def gemini_input_limit_exceeded(error: BaseException) -> bool:
+    """Recognize only explicit input/context-limit HTTP 400s; retain no text."""
+    if gemini_http_status(error) != 400:
+        return False
+    message = getattr(error, "message", None)
+    if not isinstance(message, str):
+        return False
+    hint = " ".join(message[:16000].lower().split())
+    patterns = (
+        r"\b(?:input|prompt) token(?:s| count)?\b.{0,160}"
+        r"\b(?:exceed(?:s|ed)?|greater than|larger than|over)\b.{0,100}\b(?:maximum|max|limit|allowed)\b",
+        r"\b(?:exceed(?:s|ed)?|above|over)\b.{0,100}\b(?:maximum|max|limit)\b.{0,100}"
+        r"\b(?:input|prompt) tokens?\b",
+        r"\b(?:input|prompt) (?:length|size)\b.{0,160}\b(?:exceed(?:s|ed)?|too (?:large|long))\b"
+        r".{0,100}\b(?:tokens?|context)\b",
+        r"\bcontext (?:length|window)\b.{0,160}"
+        r"\b(?:exceed(?:s|ed)?|too (?:large|long)|larger than|greater than)\b",
+        r"\b(?:maximum|max) context length\b.{0,200}\b(?:requested|resulted in|exceed(?:s|ed)?)\b",
+    )
+    return any(re.search(pattern, hint) for pattern in patterns)
 
 
 def _api_fields(error: BaseException) -> tuple[str | None, str | None]:

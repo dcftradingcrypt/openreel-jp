@@ -68,6 +68,7 @@ class RenderRequest(RequestModel):
 class ResumeRequest(RequestModel):
     max_model_calls: int | None = Field(default=None, ge=1, le=200)
     model: str | None = Field(default=None, min_length=1, max_length=200)
+    gemini_model_recovery: bool | None = None
     connection_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     expected_model: str | None = Field(default=None, min_length=1, max_length=200)
 
@@ -449,6 +450,7 @@ def create_app(
         require_current_model(job, body.expected_model if body else None)
         return manager.resume(
             job_id, max_model_calls=body.max_model_calls if body else None, model=body.model if body else None,
+            gemini_model_recovery=body.gemini_model_recovery if body else None,
         )
 
     @app.post("/api/jobs/{job_id}/render")

@@ -82,6 +82,10 @@ async def _backend(monkeypatch, handler, http_module="httpx", **backend_options)
         return original_client(**kwargs)
 
     monkeypatch.setattr(genai, "Client", create_client)
+    # These existing cases exercise Files API serialization and explicit-model
+    # errors. Keep that path selected now that small inputs can travel inline.
+    monkeypatch.setattr(analysis._GeminiBackend, "_INLINE_VIDEO_MAX_BYTES", 0)
+    backend_options.setdefault("model_recovery", False)
     backend = analysis._GeminiBackend("fixture-key-do-not-use", "gemini-2.5-flash", **backend_options)
     try:
         yield backend
@@ -345,7 +349,7 @@ async def test_prepare_is_idempotent_pins_api_and_does_not_override_normal_outpu
 
 
 @pytest.mark.parametrize("probe", ["file_missing", "model_missing", "both_available", "reads_fail", "reads_timeout"])
-async def test_generation_404_checks_metadata_before_cleanup_without_retrying_inference(monkeypatch, tmp_path, probe):
+async def test_generation_404_checks_metadata_before_cleanup_with_bounded_file_retry(monkeypatch, tmp_path, probe):
     import httpx
 
     video = tmp_path / "動画.mp4"
@@ -409,9 +413,10 @@ async def test_generation_404_checks_metadata_before_cleanup_without_retrying_in
             assert diagnostic["model_check"] == diagnostic["file_check"] == "failed"
         assert not backend.cleanup_warnings and backend._prepared is False
     assert requests[-1].method == "DELETE"
-    assert sum(request.url.path.endswith(":generateContent") for request in requests) == 1
-    assert sum(request.method == "GET" for request in requests) == 3
-    assert reserved == [1]
+    attempts = 2 if probe == "file_missing" else 1
+    assert sum(request.url.path.endswith(":generateContent") for request in requests) == attempts
+    assert sum(request.method == "GET" for request in requests) == 3 * attempts
+    assert reserved == [1] * attempts
 
 
 @pytest.mark.parametrize("has_json", [False, True])
