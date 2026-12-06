@@ -48,6 +48,7 @@ class ConnectionRequest(RequestModel):
 class CreateRequest(RequestModel):
     input_path: str | None = Field(default=None, max_length=4096)
     source_id: str | None = Field(default=None, max_length=32)
+    observation_job_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     youtube_url: str | None = Field(default=None, max_length=2048)
     settings: StudioSettings = Field(default_factory=StudioSettings)
     manual_segments: list[Span] | None = Field(default=None, min_length=1, max_length=3)
@@ -476,7 +477,8 @@ def create_app(
             if not Path(source).resolve().is_relative_to(metadata.parent.resolve()):
                 raise ValueError("動画の保存先が一致しません。動画を選び直してください。")
         return manager.create(
-            body.settings, source=source, url=body.youtube_url, manual_segments=body.manual_segments
+            body.settings, source=source, url=body.youtube_url, manual_segments=body.manual_segments,
+            observation_job_id=body.observation_job_id,
         )
 
     @app.get("/api/jobs")

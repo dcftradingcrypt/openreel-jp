@@ -176,7 +176,7 @@
     const activeStatuses = new Set(['queued','downloading','analyzing','rendering']);
     const statusNames = {queued:'待機中',downloading:'動画を準備中',analyzing:'分析中',ready:'候補の確認待ち',rendering:'書き出し中',completed:'書き出し完了',cancelled:'中断済み',interrupted:'処理が中断しています',failed:'エラー'};
     const candidateNames = {accepted:'採用可',needs_review:'確認が必要',rejected:'見送り'};
-    const state = {system:null,jobs:[],job:null,jobId:null,sourceType:'file',file:null,fileUrl:null,uploadedSource:null,uploadController:null,submitting:false,connecting:false,polling:false,lastListAt:0,sidebarSignature:'',summarySignature:'',timelineSignature:'',drafts:new Map(),cardSignatures:new Map(),cardErrors:new Map(),pendingCandidates:new Set(),jobAction:false,modelTouched:false,provider:null,auth:null,authBusy:false,authUrl:'',authOutcome:'',loadingModels:false,modelLists:{},modelSelected:{},modelRecommended:{},modelAttempted:new Set(),modelSignature:'',lastSystemAt:0,lastAuthAt:0,mediaBusy:false,stopped:false,manualRangeTouched:false,resumeModelJobId:null,resumeModel:"",resumeModelBase:"",resumeModels:[],resumeModelsLoaded:false,resumeModelsLoading:false,resumeModelMessage:"",resumeModelSignature:"",keyEpoch:0,geminiRevision:null,accountSignature:''};
+    const state = {system:null,jobs:[],job:null,jobId:null,sourceType:'file',file:null,fileUrl:null,uploadedSource:null,uploadController:null,submitting:false,connecting:false,polling:false,lastListAt:0,sidebarSignature:'',summarySignature:'',timelineSignature:'',drafts:new Map(),cardSignatures:new Map(),cardErrors:new Map(),pendingCandidates:new Set(),jobAction:false,modelTouched:false,provider:null,auth:null,authBusy:false,authUrl:'',authOutcome:'',loadingModels:false,modelLists:{},modelSelected:{},modelRecommended:{},modelAttempted:new Set(),modelSignature:'',lastSystemAt:0,lastAuthAt:0,mediaBusy:false,stopped:false,manualRangeTouched:false,resumeModelJobId:null,resumeModel:"",resumeModelBase:"",resumeModels:[],resumeModelsLoaded:false,resumeModelsLoading:false,resumeModelMessage:"",resumeModelSignature:"",keyEpoch:0,geminiRevision:null,accountSignature:'',reeditOrigin:null};
     let globalRetryAction = null;
     const jobPath = id => `/api/jobs/${encodeURIComponent(id)}`;
     const candidatesOf = job => Array.isArray(job?.report?.candidates) ? job.report.candidates : [];
@@ -258,7 +258,7 @@
       document.querySelectorAll('input[name=provider]').forEach(el=>el.disabled=busy);
       $('analyzeButton').disabled=busy||!available||(state.loadingModels&&!manual);
       $('analyzeButton').innerHTML=busy?'<span class="spinner"></span>準備しています…':`${manual?'切り抜きの確認へ':state.provider?'候補を見つける':'使い方を選んで始める'}${icon('arrow')}`;
-      $('submitHint').textContent=manual?'指定した区間を確認してから書き出します。AIには動画を送りません。':'まず候補を作ります。内容と切り抜き位置を確認してから、選んだ動画を書き出せます。';
+      $('submitHint').textContent=manual?'指定した区間を確認してから書き出します。AIには動画を送りません。':state.reeditOrigin?'元動画と判定条件が同じなら、保存済みの全編観察を再利用します。候補の選定・再確認にはAI利用が発生します。':'まず候補を作ります。内容と切り抜き位置を確認してから、選んだ動画を書き出せます。';
     }
     function updateMode(){
       const mode=document.querySelector('input[name=mode]:checked').value;
@@ -393,7 +393,7 @@
     function renderSidebar(){const sorted=[...state.jobs].sort((a,b)=>String(b.updated_at||'').localeCompare(String(a.updated_at||'')));const signature=JSON.stringify([state.jobId,sorted.map(j=>[j.id,j.name,j.status,j.updated_at])]);if(signature===state.sidebarSignature)return;state.sidebarSignature=signature;$('jobList').innerHTML=sorted.length?sorted.map(j=>`<button type="button" class="job-item${j.id===state.jobId?' active':''}" data-job-id="${esc(j.id)}"${j.id===state.jobId?' aria-current="page"':''}><span class="job-item-title">${esc(j.name||'名称未設定の動画')}</span><span class="job-item-meta"><span class="dot" style="color:${j.status==='failed'?'var(--red)':isActive(j)?'var(--teal)':'#869b8e'}"></span>${esc(statusNames[j.status]||j.status)}<span style="margin-left:auto">${esc(dateText(j.updated_at))}</span></span></button>`).join(''):'<p class="side-empty">作業を始めると、ここに残ります。</p>';}
     function adoptJob(job){const i=state.jobs.findIndex(j=>j.id===job.id);if(i>=0)state.jobs[i]=job;else state.jobs.unshift(job);renderSidebar();if(job.id===state.jobId){state.job=job;updateJob(job);}}
     function pauseVideos(){document.querySelectorAll('video').forEach(v=>v.pause());}
-    function showNew(push=true){pauseVideos();state.jobId=null;state.job=null;$('newView').hidden=false;$('jobView').hidden=true;$('topbarCurrent').textContent='／ 新しい作業';document.title='OpenReel JP — 動画の切り抜き';if(push)history.pushState(null,'','#new');renderSidebar();}
+    function showNew(push=true){pauseVideos();state.reeditOrigin=null;state.jobId=null;state.job=null;$('newView').hidden=false;$('jobView').hidden=true;$('topbarCurrent').textContent='／ 新しい作業';document.title='OpenReel JP — 動画の切り抜き';if(push)history.pushState(null,'','#new');renderSidebar();}
     async function openJob(id,push=true){if(!id)return;pauseVideos();state.jobId=id;state.job=null;delete $('resumeOptions').dataset.openedJob;state.summarySignature='';state.timelineSignature='';state.cardSignatures.clear();$('newView').hidden=true;$('jobView').hidden=false;$('jobTitle').textContent='作業を読み込んでいます…';$('jobActionError').classList.add('hidden');$('jobNotices').innerHTML='';updateAnalysisNotes(null);updateErrorDetails(null);$('candidates').innerHTML='';$('sourceVideo').removeAttribute('src');$('sourceVideo').load();$('sourceVideo').hidden=true;$('sourcePlaceholder').hidden=false;$('sourcePlaceholderText').textContent='元の動画を準備しています';$('summaryContent').innerHTML='<p class="summary-placeholder">作業を読み込んでいます…</p>';$('renderTray').classList.add('hidden');$('downloadReport').classList.add('hidden');$('reeditJob').classList.add('hidden');$('resumeJob').classList.add('hidden');$('cancelJob').classList.add('hidden');if(push)history.pushState(null,'',`#job/${encodeURIComponent(id)}`);renderSidebar();try{const job=await api(jobPath(id));if(state.jobId===id){clearGlobalError();adoptJob(job);}}catch(error){if(state.jobId===id){$('jobTitle').textContent='作業を開けませんでした';globalError(errorText(error),()=>openJob(id,false));}}}
     function currentFromHash(){const match=location.hash.match(/^#job\/(.+)$/);if(match){let id;try{id=decodeURIComponent(match[1]);}catch{id=match[1];}openJob(id,false);}else showNew(false);}
     function setSource(type,focus=false){state.sourceType=type;document.querySelectorAll('[data-source]').forEach(tab=>{const active=tab.dataset.source===type;tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;if(active&&focus)tab.focus();});$('sourceFile').hidden=type!=='file';$('sourcePath').hidden=type!=='path';$('sourceYoutube').hidden=type!=='youtube';$('inputPath').required=type==='path';$('youtubeUrl').required=type==='youtube';if(type!=='file')$('filePreview').pause();}
@@ -446,6 +446,7 @@
           if(!state.uploadedSource){const form=new FormData();form.append('file',state.file);state.uploadedSource=await api('/api/uploads',{method:'POST',body:form,signal:state.uploadController.signal});}
           payload.source_id=state.uploadedSource.source_id;if(!payload.source_id)throw new Error('動画を取り込めませんでした。もう一度動画を選んでください。');
         }else if(state.sourceType==='path')payload.input_path=$('inputPath').value.trim();else payload.youtube_url=$('youtubeUrl').value.trim();
+        if(settings.provider!=='manual'&&state.reeditOrigin?.id&&payload.input_path===state.reeditOrigin.source)payload.observation_job_id=state.reeditOrigin.id;
         if(state.uploadController.signal.aborted)throw new DOMException('Aborted','AbortError');
         $('uploadProgressText').textContent=manualSegments?'選んだ区間を準備しています…':'分析を開始しています…';$('cancelUpload').hidden=true;
         const job=await api('/api/jobs',{method:'POST',body:payload});adoptJob(job);await openJob(job.id);window.scrollTo({top:0,behavior:'smooth'});
@@ -611,9 +612,10 @@
       const modelText=actualModels.length?`分析に使ったモデル：${actualModels.join('、')}`:savedModels.length?`保存された分析モデル：${savedModels.join('、')}`:job.analysis_model?`保存された分析モデル：${job.analysis_model}`:'';
       const coverage=Array.isArray(report.coverage)?report.coverage:[];
       const done=coverage.filter(v=>['completed','done','analyzed','complete'].includes(v.status)||v.completed===true).length;
+      const reused=coverage.filter(v=>v.cached===true).length;
       let coverageHtml='';
       if(coverage.length){coverageHtml=`<details class="report-details"><summary>分析した区間を確認（${coverage.length} 区間）</summary><ul class="coverage-list">${coverage.map(v=>{const start=v.start??v.start_seconds??v.start_sec;const end=v.end??v.end_seconds??v.end_sec;const range=start!==undefined&&end!==undefined?`${formatTime(start)}–${formatTime(end)}`:'区間';const label=['completed','done','analyzed','complete'].includes(v.status)||v.completed===true?'確認済み':v.status==='failed'?'失敗':v.status==='pending'?'未処理':v.status||'';return `<li><span class="mono">${esc(range)}</span>${label?' · '+esc(label):''}${v.error?' — '+esc(v.error):''}</li>`;}).join('')}</ul></details>`;}
-      $('summaryContent').innerHTML=`<p class="summary-theme">${esc(report.theme||'主題は取得できませんでした')}</p><p class="summary-text">${esc(report.summary||'')}</p>${modelText?`<p class="hint">${esc(modelText)}</p>`:''}<div class="summary-stats"><span>候補 <strong>${candidatesOf(job).length}</strong> 本</span><span>AIへの依頼 <strong>${finite(report.model_calls)}</strong>${job.settings?.max_model_calls?' / '+finite(job.settings.max_model_calls):''} 回</span>${done?`<span>確認済み <strong>${done}</strong> 区間</span>`:''}</div>${coverageHtml}`;
+      $('summaryContent').innerHTML=`<p class="summary-theme">${esc(report.theme||'主題は取得できませんでした')}</p><p class="summary-text">${esc(report.summary||'')}</p>${modelText?`<p class="hint">${esc(modelText)}</p>`:''}<div class="summary-stats"><span>候補 <strong>${candidatesOf(job).length}</strong> 本</span><span>AIへの依頼 <strong>${finite(report.model_calls)}</strong>${job.settings?.max_model_calls?' / '+finite(job.settings.max_model_calls):''} 回</span>${done?`<span>確認済み <strong>${done}</strong> 区間</span>`:''}${reused?`<span>保存済み観察を再利用 <strong>${reused}</strong> 区間</span>`:''}</div>${coverageHtml}`;
     }
     function candidateDuration(candidate){return(candidate.segments||[]).reduce((total,s)=>total+Math.max(0,finite(s.end)-finite(s.start)),0);}
     function segmentsText(candidate){return(candidate.segments||[]).map(s=>`${formatTime(s.start)}–${formatTime(s.end)}`).join(' / ');}
@@ -681,6 +683,9 @@
       const job=state.job;if(!job?.source||isActive(job)||state.jobAction)return;
       const settings=job.settings||{};
       showNew();clearFile();setSource('path');$('inputPath').value=job.source;
+      if(job.report&&job.source_fingerprint)state.reeditOrigin={id:job.id,source:job.source};
+      const previousModels=state.modelLists[settings.provider||'gemini']||[];
+      if(settings.model&&(!previousModels.length||previousModels.some(model=>model.id===settings.model)))state.modelSelected[settings.provider||'gemini']=settings.model;
       selectProvider(settings.provider||'gemini');
       for(const [id,key] of [['structure','structure'],['instructions','instructions'],['minSeconds','min_seconds'],['maxSeconds','max_seconds'],['maxClips','max_clips'],['scanFps','scan_fps'],['detailFps','detail_fps'],['windowSeconds','window_seconds'],['overlapSeconds','overlap_seconds'],['maxModelCalls','max_model_calls'],['layout','layout']]){
         if(settings[key]!=null)$(id).value=settings[key];else if(id==='structure')$(id).value='whole';
@@ -690,7 +695,7 @@
       $('geminiModelRecovery').checked=settings.gemini_model_recovery!==false;
       $('reviewExport').checked=settings.review_export!==false;
       updateMode();updateFormAvailability();$('structure').scrollIntoView({block:'center'});$('structure').focus();
-      $('submitHint').textContent='元動画と条件を引き継ぎました。始めると別の作業として再分析します。以前の候補・書き出しは残ります。';
+      $('submitHint').textContent=state.reeditOrigin?'構成・本数・長さを変えても、元動画の保存済み観察を引き継げます。判定方法・モデル・観察条件・編集希望が変わった場合や記録が残っていない場合は、必要な区間を確認します。以前の候補と書き出しは残ります。':'元動画と条件を引き継ぎました。保存済みの全編観察がない場合は新しく分析します。';
     });
     $('copyErrorDetails').addEventListener('click',copyErrorDetails);
     $('resumeModelRecovery').addEventListener('change',()=>{if(state.job)updateRecovery(state.job);});

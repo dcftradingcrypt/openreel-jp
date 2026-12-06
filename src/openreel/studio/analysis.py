@@ -204,7 +204,7 @@ def _file_hash(path: Path, cancelled: Cancelled) -> str:
     return result.hexdigest()
 
 
-def _atomic_json(path: Path, value: dict) -> None:
+def _atomic_json(path: Path, value: dict | list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1267,7 +1267,7 @@ class _Session:
                 # Missing, invalid or overlong legacy paths are not successful
                 # analysis. Preserve old files; fresh output uses the short name.
                 continue
-            self._record_input(payload.get("input_metadata", {}), cached=True)
+            self._record_input(payload.get("input_metadata", {}), cached=not payload.get("inherited_response", False))
             # A progress/store failure must not be mistaken for a corrupt
             # response or delete a valid result the user can resume later.
             await self.progress(self._progress_text(
@@ -1562,6 +1562,53 @@ def _analysis_settings(settings: StudioSettings) -> dict:
     if settings.provider == "gemini":
         excluded.add("provider")
     return settings.model_dump(exclude=excluded)
+
+
+def observation_compatible(previous: StudioSettings, current: StudioSettings) -> bool:
+    """Only reuse observations made with the same media input and analysis focus."""
+    fields = ("provider", "model", "mode", "scan_fps", "window_seconds",
+              "overlap_seconds", "instructions", "gemini_model_recovery")
+    return previous.provider != "manual" and all(
+        getattr(previous, key) == getattr(current, key) for key in fields
+    )
+
+
+def _analysis_identity(source_hash: str, settings: StudioSettings) -> str:
+    # Preserve the exact identity of already-written v0.3.11/12 caches.
+    return _digest({
+        "source": source_hash,
+        "settings": _analysis_settings(settings),
+        "version": PROMPT_VERSION,
+        **({"input_version": _input_version(settings)} if settings.provider == "chatgpt" else {}),
+    })
+
+
+def _inherit_observation_cache(previous: Path, destination: Path, cancelled: Cancelled) -> None:
+    """Copy saved JSON observations/partitions, never media or request budgets.
+
+    Cache reads still validate the response schema and exact stage/prompt key.
+    An incomplete or older-version cache can only supply matching records.
+    Do not restore a previous job's recovery state or cumulative request count.
+    """
+    if previous.resolve() == destination.resolve() or not previous.is_dir():
+        return
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in previous.glob("*.json"):
+        _check_cancelled(cancelled)
+        target = destination / path.name
+        if target.exists():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, dict) and "result" in payload:
+            if payload.get("prompt_version") != PROMPT_VERSION:
+                continue
+            payload["inherited_response"] = True
+        elif not isinstance(payload, (dict, list)):
+            continue
+        _atomic_json(target, payload)
 
 
 def _proposal_in_window(proposal: _Proposal, seeds: list[dict], window: Span) -> dict:
@@ -1924,6 +1971,8 @@ async def analyze_video(
     cancelled: Cancelled,
     *,
     backend_factory: BackendFactory | None = None,
+    observation_settings: StudioSettings | None = None,
+    observation_work_dir: Path | None = None,
 ) -> AnalysisReport:
     from .media import make_analysis_audio_clip, make_analysis_clip, probe
 
@@ -1937,28 +1986,40 @@ async def analyze_video(
         raise StudioAnalysisError("元動画に音声がありません。「映像だけ」を選んで作り直してください。")
     await progress("元動画を確認しています", 0.01)
     source_hash = await asyncio.to_thread(_file_hash, source, cancelled)
-    identity = _digest(
-        {
-            "source": source_hash,
-            "settings": _analysis_settings(settings),
-            "version": PROMPT_VERSION,
-            **({"input_version": _input_version(settings)} if settings.provider == "chatgpt" else {}),
-        }
+    identity = _analysis_identity(source_hash, settings)
+    scan_settings = (
+        observation_settings if observation_settings is not None
+        and observation_compatible(observation_settings, settings) else settings
     )
+    scan_identity = _analysis_identity(source_hash, scan_settings)
     session = _Session(work_dir, identity, settings, api_key, progress, cancelled, backend_factory)
+    detail_cache = session.cache_dir
+    scan_cache = work_dir / "response-cache" / scan_identity
     windows = plan_windows(info.duration, settings.window_seconds, settings.overlap_seconds)
     scans: list[dict] = []
     coverage: list[dict] = []
     warnings: list[str] = []
     scan_fps = min(info.fps, 1.0 if settings.mode == "speech" else settings.scan_fps)
     try:
+        session.cache_dir = scan_cache
+        scan_cache.mkdir(parents=True, exist_ok=True)
+        if observation_work_dir is not None and observation_settings is not None and observation_compatible(
+            observation_settings, settings
+        ):
+            await progress("保存済みの全編観察記録を引き継いでいます", 0.02)
+            await asyncio.to_thread(
+                _inherit_observation_cache,
+                observation_work_dir / "response-cache" / scan_identity,
+                scan_cache,
+                cancelled,
+            )
         for index, window in enumerate(windows):
             _check_cancelled(cancelled)
             parts = await request_video_windows(
                 session, source=source, context=window, fps=scan_fps,
                 stage=f"scan-{index:05d}", schema=_ScanResponse,
                 prompt=lambda part, original=window, number=index: (
-                    scan_prompt(settings, part.end - part.start, number, len(windows))
+                    scan_prompt(scan_settings, part.end - part.start, number, len(windows))
                     + ("\n入力上限に合わせ、この区間をさらに分割しています。前後も重なり付きで確認します。"
                        if part != original else "")
                 ),
@@ -1983,7 +2044,7 @@ async def analyze_video(
 
                     corrected, repair_cached = await session.request(
                         repair_stage, _ScanResponse,
-                        scan_prompt(settings, part.end - part.start, index, len(windows))
+                        scan_prompt(scan_settings, part.end - part.start, index, len(windows))
                         + "\n前回は範囲外の時刻がありました。実際の添付をもう一度観察してください。"
                         + f" 添付開始は0秒、最後は{part.end - part.start:.6f}秒です。"
                           " 時刻を推測や補正せず、実際に確認した添付内の経過秒を返してください。",
@@ -1999,7 +2060,8 @@ async def analyze_video(
                         for event in corrected.events
                     )
                     if invalid_after < invalid and len(corrected.events) - invalid_after >= valid_before:
-                        response, cached, metadata = corrected, repair_cached, dict(session.last_input_metadata)
+                        response, metadata = corrected, dict(session.last_input_metadata)
+                    cached = cached and repair_cached
                 scan, scan_warnings = _convert_scan(response, part, index, event_prefix=prefix)
                 scans.append(scan)
                 warnings.extend(scan_warnings)
@@ -2010,6 +2072,9 @@ async def analyze_video(
                     {"start": part.start, "end": part.end, "fps": None if settings.mode == "speech" else scan_fps,
                      "status": "analyzed", "cached": cached, "provider": settings.provider, "input": metadata}
                 )
+        # Compose with the NEW editorial settings. Full-video observations
+        # are separate from proposals, detailed checks and the completed clip.
+        session.cache_dir = detail_cache
         synthesis, _ = await session.request(
             "theme",
             _SynthesisResponse,

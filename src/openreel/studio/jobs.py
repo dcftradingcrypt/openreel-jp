@@ -257,6 +257,7 @@ class JobManager:
         source: str | None = None,
         url: str | None = None,
         manual_segments: list[Span] | None = None,
+        observation_job_id: str | None = None,
     ) -> dict:
         if settings.provider == "gemini":
             self.require_key()
@@ -268,6 +269,12 @@ class JobManager:
             raise ValueError("動画ファイルまたはYouTube URLを1つ指定してください。")
         path = source_path(source) if source else None
         canonical_url = youtube_url(url) if url else None
+        if observation_job_id:
+            prior = self.store.get(observation_job_id)
+            if (settings.provider == "manual" or not prior.get("report") or not prior.get("source")
+                    or not path or Path(prior["source"]).resolve() != path
+                    or not prior.get("source_fingerprint") or self.active(observation_job_id)):
+                raise ValueError("引き継ぐ作業には完了した分析と同じ元動画が必要です。")
         job = {
             "id": uuid.uuid4().hex,
             "name": path.name if path else "YouTube動画",
@@ -293,6 +300,7 @@ class JobManager:
             "resume_action": "manual" if settings.provider == "manual" else "analyze",
             "manual_segments": [span.model_dump() for span in manual_segments] if manual_segments else None,
             "source_fingerprint": None,
+            "observation_job_id": observation_job_id,
         }
         self.store.save(job)
         self.tasks[job["id"]] = asyncio.create_task(self._run(job["id"], job["resume_action"]))
@@ -387,10 +395,27 @@ class JobManager:
                 if action == "render" and current_hash != job.get("source_fingerprint"):
                     raise RuntimeError("元動画が分析時から変わっています。新しい作業として分析してください。")
                 if action == "analyze":
-                    from openreel.studio.analysis import analyze_video
+                    from openreel.studio.analysis import analyze_video, observation_compatible
 
+                    scan_kwargs = {}
+                    scan_settings = settings
+                    prior_id = job.get("observation_job_id")
+                    if prior_id:
+                        prior = self.store.get(prior_id)
+                        if prior.get("source_fingerprint") != current_hash:
+                            raise RuntimeError(
+                                "元動画が前回の分析時から変更されています。新しい作業として読み込んでください。"
+                            )
+                        previous = StudioSettings.model_validate(prior.get("observation_settings") or prior["settings"])
+                        if observation_compatible(previous, settings):
+                            scan_settings = previous
+                            scan_kwargs = {
+                                "observation_settings": previous,
+                                "observation_work_dir": self.store.job_dir(prior_id) / "analysis",
+                            }
                     job["status"] = "analyzing"
                     job["source_fingerprint"] = current_hash
+                    job["observation_settings"] = scan_settings.model_dump(mode="json")
                     self.store.save(job)
                     report = await analyze_video(
                         source=source,
@@ -400,6 +425,7 @@ class JobManager:
                         progress=lambda text, ratio: self.update_progress(job, text, ratio),
                         cancelled=lambda: job["status"] == "cancelled",
                         backend_factory=self.backend_factory(settings),
+                        **scan_kwargs,
                     )
                     if await asyncio.to_thread(fingerprint, source) != current_hash:
                         raise RuntimeError("分析中に元動画が変更されました。元動画を閉じて再開してください。")
