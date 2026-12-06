@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import random
+import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -255,7 +256,10 @@ class _GeminiBackend:
     _TRANSIENT_RETRY_DELAYS = (5.0, 15.0, 30.0)
     _MAX_RETRY_DELAY = 120.0
 
-    def __init__(self, api_key: str, model: str, *, model_recovery: bool = True):
+    def __init__(
+        self, api_key: str, model: str, *, model_recovery: bool = True, input_mode: str = "mixed",
+    ):
+        self.input_mode = input_mode
         self.requested_model = model.strip().removeprefix("models/")
         self.model_recovery = model_recovery
         self.model = canonical_gemini_model(model) if model_recovery else self.requested_model
@@ -661,6 +665,33 @@ class _GeminiBackend:
         reserve: Callable[[], None],
         cancelled: Cancelled,
     ) -> ResponseT:
+        if (
+            video is None or self.input_mode == "mixed"
+            or (self.input_mode == "speech" and video.suffix.lower() == ".wav")
+        ):
+            return await self._generate_media(schema, prompt, video, fps, reserve, cancelled)
+        from .media import select_analysis_media
+
+        _check_cancelled(cancelled)
+        self.retry_state = None
+        self.last_retry_error = None
+        self.operation = "prepare"
+        # Prepare once, and keep the same selected input through every retry,
+        # continuation and model recovery. Remove only our temporary files.
+        with tempfile.TemporaryDirectory(prefix="g-", dir=video.parent) as directory:
+            selected = await select_analysis_media(video, Path(directory), self.input_mode)
+            _check_cancelled(cancelled)
+            return await self._generate_media(schema, prompt, selected, fps, reserve, cancelled)
+
+    async def _generate_media(
+        self,
+        schema: type[ResponseT],
+        prompt: str,
+        video: Path | None,
+        fps: float,
+        reserve: Callable[[], None],
+        cancelled: Cancelled,
+    ) -> ResponseT:
         self.retry_state = None
         self.last_retry_error = None
         self._generation_requests = 0
@@ -956,9 +987,12 @@ class _GeminiBackend:
         uploaded = None
         uploaded_name = None
         self.operation = "prepare"
+        is_audio = video is not None and video.suffix.lower() == ".wav"
+        mime_type = "audio/wav" if is_audio else "video/mp4"
         self.last_input_metadata = {
             "requested_model": self.requested_model, "effective_model": self.model,
-            "input_type": "video" if video is not None else "text", "transport": "text",
+            "input_type": ("audio" if is_audio else "video") if video is not None else "text",
+            "analysis_mode": self.input_mode, "transport": "text",
         }
         try:
             _check_cancelled(cancelled)
@@ -979,7 +1013,7 @@ class _GeminiBackend:
                     self.last_input_metadata["transport"] = "inline"
                     # Send the actual prepared clip with the generation input.
                     # There is no separate File URI that can expire or be lost.
-                    video_data = {"inline_data": self.types.Blob(data=inline, mime_type="video/mp4")}
+                    video_data = {"inline_data": self.types.Blob(data=inline, mime_type=mime_type)}
                 else:
                     self.last_input_metadata["transport"] = "files"
                     # A stream keeps Japanese filenames out of ASCII upload
@@ -987,7 +1021,7 @@ class _GeminiBackend:
                     with video.open("rb") as stream:
                         uploaded = await self.client.aio.files.upload(
                             file=stream,
-                            config=self.types.UploadFileConfig(mime_type="video/mp4"),
+                            config=self.types.UploadFileConfig(mime_type=mime_type),
                         )
                     self.operation = "processing"
                     uploaded_name = getattr(uploaded, "name", None)
@@ -1045,14 +1079,14 @@ class _GeminiBackend:
                             "Geminiから動画の参照先が返らず、解析を開始できませんでした。",
                             code="GEMINI_FILE_REFERENCE_MISSING", uploaded=uploaded,
                         )
-                    video_data = {"file_data": self.types.FileData(file_uri=uploaded.uri, mime_type="video/mp4")}
-                contents.append(
-                    self.types.Part(
-                        **video_data,
-                        media_processing="STATIC",
+                    video_data = {"file_data": self.types.FileData(file_uri=uploaded.uri, mime_type=mime_type)}
+                if is_audio:
+                    contents.append(self.types.Part(**video_data))
+                else:
+                    contents.append(self.types.Part(
+                        **video_data, media_processing="STATIC",
                         video_metadata=self.types.VideoMetadata(fps=min(fps, 24.0)),
-                    )
-                )
+                    ))
             contents.append(prompt)
             await self._preflight_input(
                 contents, schema, has_video=video is not None, uploaded=uploaded, cancelled=cancelled,
@@ -1136,7 +1170,7 @@ class _Session:
             self.backend = backend_factory(settings, self.cache_dir)
         elif settings.provider == "gemini":
             self.backend = _GeminiBackend(
-                api_key, settings.model, model_recovery=settings.gemini_model_recovery
+                api_key, settings.model, model_recovery=settings.gemini_model_recovery, input_mode=settings.mode
             )
         else:
             raise StudioAnalysisError("ChatGPTへのログインと接続設定が必要です。Geminiへ自動変更はしません。")
@@ -1624,15 +1658,20 @@ def _review_timeline(candidate: Candidate) -> list[dict]:
     return timeline
 
 
-def _checked_review(response: _ReviewResponse, issues: list[str] | None = None) -> _ReviewResponse:
+def _checked_review(
+    response: _ReviewResponse, issues: list[str] | None = None, *, audio_only: bool = False,
+) -> _ReviewResponse:
     warnings = list(dict.fromkeys([*response.warnings, *(issues or [])]))
     checks = (response.setup_visible, response.action_visible, response.result_visible,
-              response.framing_ok, response.continuity_ok)
+              (response.framing_ok or audio_only), response.continuity_ok)
     status = response.status
     if status == "passed" and (not all(checks) or warnings):
         status = "needs_review"
         warnings.append("完成動画の確認項目に未確認または問題があるため、自動合格にはしませんでした。")
-    return response.model_copy(update={"status": status, "warnings": list(dict.fromkeys(warnings))})
+    return response.model_copy(update={
+        "status": status, "warnings": list(dict.fromkeys(warnings)),
+        "framing_ok": False if audio_only else response.framing_ok,
+    })
 
 
 def _legacy_marker_exists(path: Path) -> bool:
@@ -1658,7 +1697,7 @@ async def _review_video(
     from .media import probe
 
     info = await probe(video)
-    fps = min(info.fps, settings.detail_fps)
+    fps = min(info.fps, 1.0 if settings.mode == "speech" else settings.detail_fps)
     marker_name = _digest({"stage": stage, "purpose": "use-windows-v1"})[:32]
     split_marker = session.cache_dir / f"m-{marker_name}.json"
     legacy_split_marker = session.cache_dir / f"{stage}-use-windows-v1.json"
@@ -1674,7 +1713,7 @@ async def _review_video(
                    if full_summary else ""),
                 use_video, fps, message, fraction,
             )
-            return _checked_review(response), dict(session.last_input_metadata)
+            return _checked_review(response, audio_only=settings.mode == "speech"), dict(session.last_input_metadata)
         except StudioInputTooLarge:
             _atomic_json(split_marker, {"split": True})
             use_windows = True
@@ -1702,7 +1741,7 @@ async def _review_video(
                              "end": window.end, "evidence": evidence})
         all_evidence.extend(evidence)
         issues.extend(part.warnings)
-        if not part.framing_ok:
+        if settings.mode != "speech" and not part.framing_ok:
             issues.append("完成動画の一部で、必要な内容が画角に収まることを確認できません。")
         if not part.continuity_ok:
             issues.append("完成動画の一部で、動作や説明のつながりを確認できません。")
@@ -1733,9 +1772,10 @@ async def _review_video(
            if full_summary else ""),
         None, fps, "確認した映像全体のつながりを整理しています", fraction,
     )
-    metadata = {"input_type": "windowed_video", "duration": info.duration, "fps": fps,
+    metadata = {"input_type": "windowed_audio" if settings.mode == "speech" else "windowed_video",
+                "duration": info.duration, "fps": None if settings.mode == "speech" else fps,
                 "windows": inputs, "merge": dict(session.last_input_metadata)}
-    return _checked_review(response, issues), metadata
+    return _checked_review(response, issues, audio_only=settings.mode == "speech"), metadata
 
 
 async def _detail_in_windows(
@@ -1784,12 +1824,14 @@ async def _detail_in_windows(
     notes = []
     for part, window, _, metadata in parts:
         if not _detail_times_valid(part, window.end - window.start):
-            from .media import make_analysis_clip
+            from .media import make_analysis_audio_clip, make_analysis_clip
 
             repair_stage = f"detail-{candidate_id}-repair-{_digest(window.model_dump())[:20]}"
             repair_path = session.cache_dir / f"v-{_digest(repair_stage)[:32]}.mp4"
 
             async def repair_video(w: Span = window, path: Path = repair_path) -> Path:
+                if settings.mode == "speech":
+                    return await make_analysis_audio_clip(source, path, w.start, w.end)
                 return await make_analysis_clip(source, path, w.start, w.end, fps)
 
             previous_part = part
@@ -1883,7 +1925,7 @@ async def analyze_video(
     *,
     backend_factory: BackendFactory | None = None,
 ) -> AnalysisReport:
-    from .media import make_analysis_clip, probe
+    from .media import make_analysis_audio_clip, make_analysis_clip, probe
 
     _validate_provider(settings)
     source = Path(source).resolve()
@@ -1891,6 +1933,8 @@ async def analyze_video(
     work_dir.mkdir(parents=True, exist_ok=True)
     _check_cancelled(cancelled)
     info = await probe(source)
+    if settings.mode == "speech" and not info.has_audio:
+        raise StudioAnalysisError("元動画に音声がありません。「映像だけ」を選んで作り直してください。")
     await progress("元動画を確認しています", 0.01)
     source_hash = await asyncio.to_thread(_file_hash, source, cancelled)
     identity = _digest(
@@ -1906,11 +1950,12 @@ async def analyze_video(
     scans: list[dict] = []
     coverage: list[dict] = []
     warnings: list[str] = []
+    scan_fps = min(info.fps, 1.0 if settings.mode == "speech" else settings.scan_fps)
     try:
         for index, window in enumerate(windows):
             _check_cancelled(cancelled)
             parts = await request_video_windows(
-                session, source=source, context=window, fps=min(info.fps, settings.scan_fps),
+                session, source=source, context=window, fps=scan_fps,
                 stage=f"scan-{index:05d}", schema=_ScanResponse,
                 prompt=lambda part, original=window, number=index: (
                     scan_prompt(settings, part.end - part.start, number, len(windows))
@@ -1932,7 +1977,9 @@ async def analyze_video(
                     repair_path = session.cache_dir / f"v-{_digest(repair_stage)[:32]}.mp4"
 
                     async def repair_video(w: Span = part, path: Path = repair_path) -> Path:
-                        return await make_analysis_clip(source, path, w.start, w.end, min(info.fps, settings.scan_fps))
+                        if settings.mode == "speech":
+                            return await make_analysis_audio_clip(source, path, w.start, w.end)
+                        return await make_analysis_clip(source, path, w.start, w.end, scan_fps)
 
                     corrected, repair_cached = await session.request(
                         repair_stage, _ScanResponse,
@@ -1940,7 +1987,7 @@ async def analyze_video(
                         + "\n前回は範囲外の時刻がありました。実際の添付をもう一度観察してください。"
                         + f" 添付開始は0秒、最後は{part.end - part.start:.6f}秒です。"
                           " 時刻を推測や補正せず、実際に確認した添付内の経過秒を返してください。",
-                        repair_video, min(info.fps, settings.scan_fps),
+                        repair_video, scan_fps,
                         f"全編確認 {index + 1}/{len(windows)}：範囲外の時刻を再確認しています",
                         0.05 + 0.45 * index / len(windows),
                     )
@@ -1960,7 +2007,7 @@ async def analyze_video(
                 if note:
                     warnings.append(f"全編確認 {part.start:g}〜{part.end:g}秒: " + note)
                 coverage.append(
-                    {"start": part.start, "end": part.end, "fps": min(info.fps, settings.scan_fps),
+                    {"start": part.start, "end": part.end, "fps": None if settings.mode == "speech" else scan_fps,
                      "status": "analyzed", "cached": cached, "provider": settings.provider, "input": metadata}
                 )
         synthesis, _ = await session.request(
@@ -2006,7 +2053,7 @@ async def analyze_video(
             candidate_id = _candidate_id(source_hash, proposal.event_ids)
             video_name = _digest({"candidate": candidate_id, "purpose": "detail"})[:32]
             output = session.cache_dir / f"v-{video_name}.mp4"
-            fps = min(info.fps, settings.detail_fps)
+            fps = min(info.fps, 1.0 if settings.mode == "speech" else settings.detail_fps)
             marker_name = _digest({"candidate": candidate_id, "purpose": "detail-use-windows-v1"})[:32]
             split_marker = session.cache_dir / f"m-{marker_name}.json"
             legacy_split_marker = session.cache_dir / f"detail-{candidate_id}-use-windows-v1.json"
@@ -2015,6 +2062,8 @@ async def analyze_video(
             fraction = 0.57 + 0.38 * index / max(1, len(proposals))
 
             async def make_detail(w: Span = context, path: Path = output) -> Path:
+                if settings.mode == "speech":
+                    return await make_analysis_audio_clip(source, path, w.start, w.end)
                 return await make_analysis_clip(source, path, w.start, w.end, fps)
 
             # Convert proposal references to LOCAL time for the detail model as well.
@@ -2081,10 +2130,15 @@ async def analyze_video(
         if not any(candidate.status == "accepted" for candidate in ranked):
             warnings.append("自動採用できる候補はありませんでした。要確認の理由を確認してください。")
         warnings.extend(session.backend.cleanup_warnings)
-        warnings.append(
-            f"全編確認は最大{settings.scan_fps:g}fps、候補の再確認は最大{settings.detail_fps:g}fpsです。"
-            "フレーム間の短い動作は見落とす場合があります。"
-        )
+        if settings.mode == "speech":
+            warnings.append("音声だけで内容とつながりを確認しました。映像や画角はAIで確認していません。")
+        else:
+            warnings.append(
+                f"全編確認は最大{settings.scan_fps:g}fps、候補の再確認は最大{settings.detail_fps:g}fpsです。"
+                "フレーム間の短い動作は見落とす場合があります。"
+            )
+            if settings.mode == "visual":
+                warnings.append("映像だけで分析しました。音声・発話の内容はAIで確認していません。")
         report = AnalysisReport(
             theme=synthesis.theme,
             summary=synthesis.summary,
@@ -2149,7 +2203,7 @@ async def review_export(
     try:
         response, input_metadata = await _review_video(
             session, video, candidate, settings, stage="export-review",
-            message="書き出した動画の画角・始まり・結果を確認しています", fraction=0.95,
+            message="書き出した動画の内容とつながりを確認しています", fraction=0.95,
         )
         warnings = list(response.warnings) + session.backend.cleanup_warnings
         status = response.status
@@ -2158,8 +2212,13 @@ async def review_export(
         note = _image_input_note(input_metadata, settings.detail_fps)
         if note:
             warnings.append(note)
+        if settings.mode == "speech":
+            warnings.append("音声のみの確認です。映像・画角は再生してご確認ください。")
+        elif settings.mode == "visual":
+            warnings.append("映像のみの確認です。音声は確認していません。")
         result = {
             "status": status,
+            "analysis_mode": settings.mode,
             "reason": response.reason,
             "warnings": list(dict.fromkeys(warnings)),
             "model_calls": session.budget.count - before,

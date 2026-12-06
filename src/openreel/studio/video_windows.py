@@ -94,7 +94,7 @@ async def request_video_windows(
     force_split: bool = False,
 ) -> list[tuple[ResponseT, Span, bool, dict]]:
     """Inspect every overlapping interval using the session's cache and budget."""
-    from .media import make_analysis_clip
+    from .media import make_analysis_audio_clip, make_analysis_clip
 
     plan_key = _key({"context": context.model_dump(), "fps": fps, "version": WINDOW_PLAN_VERSION})
     plan_name = _key({"stage": stage, "plan": plan_key}, length=32)
@@ -126,6 +126,8 @@ async def request_video_windows(
         output = session.cache_dir / f"v-{video_name}.mp4"
 
         async def make_video(w: Span = window, path: Path = output) -> Path:
+            if session.settings.mode == "speech":
+                return await make_analysis_audio_clip(source, path, w.start, w.end)
             return await make_analysis_clip(source, path, w.start, w.end, fps)
 
         try:

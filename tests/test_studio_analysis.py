@@ -173,7 +173,7 @@ class FakeBackend:
     fail_theme = False
     duplicate_proposal = False
 
-    def __init__(self, api_key, model, *, model_recovery=True):
+    def __init__(self, api_key, model, *, model_recovery=True, input_mode="mixed"):
         self.cleanup_warnings = []
 
     async def close(self):

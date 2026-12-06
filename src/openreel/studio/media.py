@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import uuid
+import wave
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -237,6 +238,62 @@ async def make_analysis_clip(source: Path, output: Path, start: float, end: floa
         return output
     finally:
         temporary.unlink(missing_ok=True)
+
+
+async def make_analysis_audio_clip(source: Path, output: Path, start: float, end: float) -> Path:
+    """Extract a time-aligned mono WAV without encoding or transmitting picture frames."""
+    inspection = await _inspect(source)
+    info = inspection.info
+    start, end = _validate_span(start, end, info.duration)
+    if inspection.audio_index is None:
+        raise MediaError("音声だけの判定を選びましたが、この動画に音声がありません。映像だけを選んでください。")
+    output = output.with_suffix(".wav").resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(f".{uuid.uuid4().hex}.partial.wav")
+    duration = _seconds(end - start)
+    audio_filter = (
+        "aresample=16000:async=1:first_pts=0,"
+        f"apad=whole_dur={duration},atrim=duration={duration}"
+    )
+    try:
+        await _run_command(
+            _ffmpeg() + ["-ss", _seconds(start), "-t", duration, "-i", info.path,
+                         "-map", f"0:{inspection.audio_index}", "-vn", "-af", audio_filter,
+                         "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-map_metadata", "-1", str(temporary)],
+            timeout=max(60, min(600, (end - start) * 4)), label="分析用音声の抽出",
+        )
+        with wave.open(str(temporary), "rb") as stream:
+            actual = stream.getnframes() / stream.getframerate()
+            if abs(actual - (end - start)) > 0.05:
+                raise MediaError("抽出した音声の長さが元の確認区間と一致しません。")
+        os.replace(temporary, output)
+        return output
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+async def select_analysis_media(source: Path, directory: Path, mode: str) -> Path:
+    """Only prepare the modality explicitly requested; never alter the source."""
+    if mode == "mixed":
+        return source
+    inspection = await _inspect(source)
+    info = inspection.info
+    if mode == "speech":
+        return await make_analysis_audio_clip(source, directory / "audio.wav", 0, info.duration)
+    if mode != "visual":
+        raise MediaError("分析方法が正しくありません。")
+    if not info.has_audio:
+        return source
+    output = directory / "visual.mp4"
+    await _run_command(
+        _ffmpeg() + ["-i", info.path, "-map", f"0:{inspection.video_index}", "-an",
+                     "-c:v", "copy", "-map_metadata", "-1", "-movflags", "+faststart", str(output)],
+        timeout=max(60, min(600, info.duration * 4)), label="音声を除いた分析用映像の作成",
+    )
+    result = await probe(output)
+    if result.has_audio or abs(result.duration - info.duration) > max(0.05, 1 / info.fps + 0.01):
+        raise MediaError("音声を除いた映像の長さまたは形式を確認できませんでした。")
+    return output
 
 
 def _layout_filter(layout: str, width: int, height: int, index: int) -> str:
